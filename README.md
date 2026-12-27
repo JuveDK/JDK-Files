@@ -19,17 +19,18 @@
 
 ## Privacidad y Política de Red
 
-Auditado estática y dinámicamente con `app-network-auditor` (**0 telemetrías detectadas**). Consulta [PRIVACY.md](PRIVACY.md) y [AUDITORIA_OFFLINE_NEUTRO.md](AUDITORIA_OFFLINE_NEUTRO.md) para el reporte completo.
+Auditado estática y dinámicamente con `app-network-auditor` (**0 telemetrías detectadas**). Todas las funciones funcionales con red se controlan con **6 interruptores individuales** en **Configuración → Acerca de → Privacidad y accesos a internet** (implementados con compuertas atómicas lock-free en `crates/rf-win/src/net_policy.rs` y sincronizados al instante con el Dock). Consulta [PRIVACY.md](PRIVACY.md) y [AUDITORIA_OFFLINE_NEUTRO.md](AUDITORIA_OFFLINE_NEUTRO.md) para el detalle completo.
 
-| Subsistemas / Conexiones | Estado en JDK-Files | Detalle |
-|---|---|---|
-| **Complementos (*Add-ons*)** | **Permitido bajo demanda** | Única conexión a internet activa (`crates/rf-app/src/addons.rs` y `addons_page.rs`): consulta el manifiesto, descarga complementos verificados por SHA-256 y abre su repositorio fuente solo al hacer clic. |
-| **Compartir por LAN + QR** | **Solo red local (LAN)** | Servidor HTTP efímero en interfaz local (`crates/rf-win/src/lan_share.rs`) con QR puro en Rust; nunca sale a internet. |
-| **Auto-actualizaciones (Velopack / GitHub Releases / Store)** | **Eliminado** | Código de red y comprobaciones periódicas removidos de `installer.rs`, `package.rs` y `settings_view.rs`. |
-| **Clima (Open-Meteo)** | **Eliminado** | Cliente WinHTTP y sondeos removidos de `crates/rf-win/src/weather.rs` y `dock/weather_card.rs`. |
-| **Calendarios remotos (`webcal://` / `.ics`)** | **Eliminado** | Hilo de sondeo remoto removido de `crates/rf-app/src/dock/cal_feed.rs`. |
-| **Tienda remota de temas (`themes.json`)** | **Deshabilitado** | Bloqueado en `crates/rf-app/src/themes_market.rs`. |
-| **Ferry / mDNS / QUIC, Búsqueda web, Benchmarks `/api/r`, Avisos externos** | **Eliminado / Bloqueado** | Deshabilitados en `rf-nearby`, `quick_search.rs`, `bench_view.rs`, `shell.rs` y `vendor/rf-gpui`. |
+| Subsistemas / Conexiones | Por defecto | Control en Configuración | Detalle |
+|---|---|---|---|
+| **Complementos (*Add-ons*)** | **ON** | `net_allow_addons` | Bajo demanda (`addons.rs`, `addons_page.rs`, `shell::open_addon_url`): consulta catálogo oficial, verifica paquetes por SHA-256 y abre su repositorio fuente al hacer clic. |
+| **Clima en el Dock (Open-Meteo)** | **OFF** | `net_allow_weather` | Restaurado detrás de interruptor (`weather.rs`, `dock/weather_card.rs`): 0 tráfico cuando está apagado; consulta Open-Meteo al activarlo. |
+| **Calendarios remotos (`webcal://` / `.ics`)** | **OFF** | `net_allow_calendars` | Solo caché local cuando está apagado; descarga periódica bajo demanda al activarlo (`dock/cal_feed.rs`, `weather::http_get_calendar`). |
+| **Tienda remota de temas (`themes.json`)** | **OFF** | `net_allow_themes_market` | Desactivada por defecto; interruptor 1-clic en *Acerca de* y en *Complementos* (`themes_market.rs`, `addons_page.rs`). |
+| **Ferry (LAN mDNS / QUIC)** | **OFF** | `net_allow_ferry` | Bloqueado por defecto (`rf-nearby/src/lib.rs`, `ferry.rs`); interruptor 1-clic para activar transferencia cifrada en red local. |
+| **Enlaces externos y búsqueda web** | **OFF** | `net_allow_external_links` | Bloquea aperturas externas y búsqueda web (`shell.rs`, `quick_search.rs`, `rtl_markdown.rs`) hasta que el usuario lo active. |
+| **Compartir por LAN + QR** | **Solo LAN** | *(Offline)* | Servidor HTTP efímero en interfaz local (`crates/rf-win/src/lan_share.rs`) con QR puro en Rust; nunca sale a internet. |
+| **Auto-actualizaciones (Velopack / GitHub / Store) y telemetría** | **Eliminado** | *(Permanente)* | Removidas permanentemente (`installer.rs`, `package.rs`, `bench_view.rs`, `vendor/rf-gpui`) para proteger esta compilación personalizada. |
 
 ---
 
@@ -103,6 +104,7 @@ Auditado estática y dinámicamente con `app-network-auditor` (**0 telemetrías 
 | [crates/rf-win/src/offline_drives.rs](crates/rf-win/src/offline_drives.rs) | 176 | Inventario buscable de unidades externas/USB desconectadas |
 | [crates/rf-app/src/lan_share_ui.rs](crates/rf-app/src/lan_share_ui.rs) | 159 | Diálogo GPUI con vista QR para compartir archivos en LAN |
 | [crates/rf-app/src/quick_editor.rs](crates/rf-app/src/quick_editor.rs) | 80 | Editor rápido de texto/código integrado (`F4`) |
+| [crates/rf-win/src/net_policy.rs](crates/rf-win/src/net_policy.rs) | 67 | Compuertas atómicas lock-free para los 6 switches de privacidad y acceso a red |
 
 ---
 

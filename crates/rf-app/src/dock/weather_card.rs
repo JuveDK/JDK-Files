@@ -20,14 +20,11 @@ pub fn refusal_line_shown(switch_on: bool, permission: Permission) -> bool {
     switch_on && permission == Permission::Denied
 }
 
-/// The cards: the switch, and the refusal line after it when it applies.
+/// The cards: the switch, and the refusal line after it when it applies (only while weather internet is allowed).
 pub fn cards(p: &Palette, s: &Settings) -> Vec<AnyElement> {
-    let _ = (p, s);
-    Vec::new()
-}
-
-#[allow(dead_code)]
-fn _cards_disabled(p: &Palette, s: &Settings) -> Vec<AnyElement> {
+    if !s.net_allow_weather {
+        return Vec::new();
+    }
     let on = s.dock_weather_location;
     let mut out = vec![card(
         p,

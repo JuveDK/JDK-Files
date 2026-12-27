@@ -4,6 +4,23 @@ Registro consolidado de todas las funcionalidades, optimizaciones, endurecimient
 
 ---
 
+## Versión `1.3.1-jdk.2` (2026-12-27)
+
+### Switches Granulares de Privacidad y Accesos a Internet
+- **Nuevo módulo de política de red atómica (`crates/rf-win/src/net_policy.rs`)**:
+  - 6 compuertas lock-free (`AtomicBool`) sincronizadas automáticamente entre el proceso principal y el proceso del Dock (`Settings::apply_side_effects` + `dock::control::Keys::net_policy`), sin necesidad de reiniciar la aplicación.
+- **Panel *Privacidad y accesos a internet* en Configuración → Acerca de (`settings_view.rs`, `settings.rs`, `settings_reset.rs`)**:
+  - **Complementos (*Add-ons*)** (`net_allow_addons`, por defecto **ON**): controla catálogo, descargas verificadas por SHA-256 y apertura de enlaces de código fuente (`rf_win::shell::open_addon_url`).
+  - **Clima en el Dock (Open-Meteo)** (`net_allow_weather`, por defecto **OFF**): restaura WinHTTP RAII en `weather.rs` y la tarjeta de ubicación en `dock/weather_card.rs` solo cuando está activo.
+  - **Calendarios remotos (`webcal://` / `.ics`)** (`net_allow_calendars`, por defecto **OFF**): conserva caché `.ics` local y habilita descarga periódica (`cal_feed.rs`, `weather::http_get_calendar`) únicamente con el switch activo.
+  - **Tienda remota de temas (`themes.json`)** (`net_allow_themes_market`, por defecto **OFF**): interruptor en *Acerca de* y tarjeta 1-clic en *Complementos* (`themes_market.rs`, `addons_page.rs`).
+  - **Ferry (LAN mDNS / QUIC)** (`net_allow_ferry`, por defecto **OFF**): compuerta atómica en `rf-nearby/src/lib.rs` y tarjeta 1-clic en `ferry.rs`.
+  - **Enlaces externos y búsqueda web** (`net_allow_external_links`, por defecto **OFF**): controla `shell.rs`, `quick_search.rs` (incluyendo fila de búsqueda web) y `rtl_markdown.rs`.
+- **Auto-actualizaciones y telemetría**: permanecen **deshabilitadas permanentemente** (`installer.rs`, `package.rs`, `bench_view.rs`) para impedir que releases upstream sobrescriban JDK-Files.
+- **Verificación**: `asmlint_scan` en hunks modificados (`E=0, S=0, W=0`), `rf-win` (`net_policy` + `weather`: `31/31` OK), `rf-nearby` OK y despliegue atómico en vivo.
+
+---
+
 ## Versión `1.3.1-jdk.1` (2026-12-26)
 
 ### Privacidad y Endurecimiento de Red (Solo Complementos con Internet)

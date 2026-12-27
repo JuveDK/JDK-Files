@@ -519,7 +519,7 @@ fn open_url(url: String) {
         return;
     }
     std::thread::spawn(move || {
-        let _ = rf_win::shell::open(std::path::Path::new(&url));
+        let _ = rf_win::shell::open_addon_url(&url);
     });
 }
 
@@ -1300,11 +1300,36 @@ fn theme_key(id: &str) -> String {
     format!("theme:{id}")
 }
 
-#[allow(dead_code)]
 fn load_themes(cx: &mut App) {
+    if !rf_win::net_policy::themes_market_allowed() {
+        let st = state(cx);
+        st.themes_loading = false;
+        st.themes = None;
+        return;
+    }
     let st = state(cx);
-    st.themes_loading = false;
-    st.themes = Some(Err("Modo sin conexión: red deshabilitada".into()));
+    if st.themes_loading {
+        return;
+    }
+    st.themes_loading = true;
+    cx.spawn(async move |cx| {
+        let got = cx.background_spawn(async { themes_market::fetch_list() }).await;
+        cx.update(|cx| {
+            let st = cx.global_mut::<State>();
+            st.themes_loading = false;
+            if let Ok(list) = &got {
+                st.theme_hay = list
+                    .themes
+                    .iter()
+                    .map(|t| rf_core::entry::fold_case(&format!("{} {}", t.name, t.author.as_deref().unwrap_or(""))))
+                    .collect();
+                st.theme_shown = THEMES_AT_FIRST;
+            }
+            st.themes = Some(got);
+            cx.refresh_windows();
+        });
+    })
+    .detach();
 }
 
 /// Brings a theme into the themes folder, off the interface thread. It is not applied: that is the next click.
@@ -1517,9 +1542,10 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         }
         return out;
     }
-    if state(cx).manifest.is_none() {
-        load(cx);
-    }
+    let (allow_addons, allow_themes) = {
+        let s = cx.global::<crate::settings::Settings>();
+        (s.net_allow_addons, s.net_allow_themes_market)
+    };
     let mut out: Vec<AnyElement> = vec![
         v_flex()
             .pb_1()
@@ -1527,10 +1553,49 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             .child(div().max_w(px(640.)).text_sm().text_color(p.text_secondary).child(t!("Eklentiler rustyfiles'a ayrı programlar olarak eklenir: yalnızca siz kurunca indirilir, rustyfiles'ın listesindeki parmak iziyle (SHA-256) denetlenir ve istediğiniz zaman kaldırılır.")))
             .into_any_element(),
     ];
+    let append_themes = |out: &mut Vec<AnyElement>, cx: &mut App| {
+        if allow_themes {
+            let cols = columns(cx);
+            out.extend(themes_section(p, cols, cx));
+        } else {
+            out.push(heading(p, t!("Temalar"), None));
+            out.push(card(
+                p,
+                L::Palette,
+                "Tienda remota de temas desactivada",
+                Some("Activa este interruptor para consultar e instalar temas comunitarios desde internet (themes.json)."),
+                crate::settings_view::switch("themes-market-enable", p, false, |_, cx| {
+                    crate::settings::update(cx, |s| s.net_allow_themes_market = true);
+                    state(cx).themes = None;
+                    load_themes(cx);
+                }),
+            ));
+        }
+    };
+    if !allow_addons {
+        out.push(card(
+            p,
+            L::Package,
+            "Acceso a internet para Complementos desactivado",
+            Some("Activa este interruptor para consultar el catálogo oficial e instalar complementos verificados por SHA-256."),
+            crate::settings_view::switch("addons-net-enable", p, false, |_, cx| {
+                crate::settings::update(cx, |s| s.net_allow_addons = true);
+                state(cx).manifest = None;
+                load(cx);
+            }),
+        ));
+        append_themes(&mut out, cx);
+        return out;
+    }
+    if state(cx).manifest.is_none() || matches!(state(cx).manifest, Some(Err(ref e)) if e.contains("desactivado")) {
+        state(cx).manifest = None;
+        load(cx);
+    }
     let st = state(cx);
     let manifest = match &st.manifest {
         None => {
             out.push(notice(p, L::LoaderCircle, t!("Eklenti listesi okunuyor…"), None, None));
+            append_themes(&mut out, cx);
             return out;
         }
         Some(Err(e)) => {
@@ -1545,6 +1610,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                     load(cx);
                 })),
             ));
+            append_themes(&mut out, cx);
             return out;
         }
         Some(Ok(m)) => m.clone(),
@@ -1617,8 +1683,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     if !rows.is_empty() {
         out.push(v_flex().w_full().gap_2().children(rows).into_any_element());
     }
-    // Keep remote themes offline: internet is enabled ONLY for official add-ons.
-    let _ = (columns, themes_section, v_flex);
+    append_themes(&mut out, cx);
     out
 }
 

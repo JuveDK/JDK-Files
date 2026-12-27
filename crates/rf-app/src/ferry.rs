@@ -175,11 +175,14 @@ pub fn apply(cx: &mut App) {
     if cx.try_global::<Ferry>().is_none() {
         return;
     }
-    stop(cx);
+    if !cx.global::<Settings>().net_allow_ferry {
+        stop(cx);
+        return;
+    }
+    apply_inner(cx);
 }
 
-#[allow(dead_code)]
-fn _apply_disabled(cx: &mut App) {
+fn apply_inner(cx: &mut App) {
     if cx.try_global::<Ferry>().is_none() {
         return;
     }
@@ -875,18 +878,21 @@ pub(crate) fn send(peer: &Peer, paths: Vec<PathBuf>, cx: &mut App) {
 
 /// Settings > Ferry.
 pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
-    let _ = (s, cx);
-    vec![crate::settings_view::card(
-        p,
-        L::ShieldCheck,
-        "Ferry deshabilitado (modo sin conexión)",
-        Some("Las transferencias de red local y el descubrimiento mDNS están deshabilitados."),
-        div().into_any_element(),
-    )]
+    if !s.net_allow_ferry {
+        return vec![crate::settings_view::card(
+            p,
+            L::ShieldCheck,
+            "Red local para Ferry desactivada",
+            Some("Activa el interruptor para permitir el descubrimiento mDNS y transferencias cifradas QUIC en tu red local (también disponible en Acerca de → Privacidad y accesos a internet)."),
+            crate::settings_view::switch("ferry-net-allow", p, false, |_, cx| {
+                settings::update(cx, |s| s.net_allow_ferry = true);
+            }),
+        )];
+    }
+    page_inner(p, s, cx)
 }
 
-#[allow(dead_code)]
-fn _page_disabled(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
+fn page_inner(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     use crate::settings_view::{button, card, dropdown, section, switch};
     let on = s.ferry_enabled;
     let mut v = vec![card(

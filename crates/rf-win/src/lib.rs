@@ -158,6 +158,7 @@ pub mod tray;
 pub mod tray_wire;
 pub mod trayhost;
 pub mod watch;
+pub mod net_policy;
 pub mod weather;
 // the weather from Windows' location service instead of a typed city (see the module)
 pub mod weather_location;

@@ -2119,6 +2119,13 @@ pub struct Settings {
     pub dock_start_pin_layout: u8,
     /// Explicit number of columns in the Start Menu pinned grid (`0` = automático según `dock_start_size`, else `4..=10`).
     pub dock_start_cols: u8,
+    /// Privacy network switches (all optional internet features default OFF except on-demand Add-ons).
+    pub net_allow_addons: bool,
+    pub net_allow_weather: bool,
+    pub net_allow_calendars: bool,
+    pub net_allow_themes_market: bool,
+    pub net_allow_ferry: bool,
+    pub net_allow_external_links: bool,
     /// How big the whole dock is (small / medium / large / extra large; medium is the dock as it always was).
     pub dock_size: crate::dock::size_pref::DockSizePref,
     /// A dock on every monitor, not only the primary one (on by default; the dock itself is opt-in). The other
@@ -2737,6 +2744,12 @@ impl Default for Settings {
             dock_start_size: 100,
             dock_start_pin_layout: 0,
             dock_start_cols: 0,
+            net_allow_addons: true,
+            net_allow_weather: false,
+            net_allow_calendars: false,
+            net_allow_themes_market: false,
+            net_allow_ferry: false,
+            net_allow_external_links: false,
             dock_size: Default::default(),
             dock_all_monitors: true,
             dock_apps_where: DockAppsWhere::All,
@@ -3389,6 +3402,15 @@ impl Settings {
     }
 
     pub(crate) fn apply_side_effects(&self) {
+        rf_win::net_policy::apply(rf_win::net_policy::NetPolicy {
+            addons: self.net_allow_addons,
+            weather: self.net_allow_weather,
+            calendars: self.net_allow_calendars,
+            themes_market: self.net_allow_themes_market,
+            ferry: self.net_allow_ferry,
+            external_links: self.net_allow_external_links,
+        });
+        rf_nearby::set_network_allowed(self.net_allow_ferry);
         rf_win::dock::layout::set_radius(self.dock_corner_radius as f32);
         rf_win::dock::preview::set_size(self.dock_preview_size.max(1) as f32 / 100.0);
         rf_win::dock::fullscreen::set_ignored_apps(&self.dock_fullscreen_ignored_apps);

@@ -8,10 +8,16 @@
 //! The addresses are secrets (Google's is called so: whoever has it reads the calendar). They are never logged, and an error is logged
 //! without them.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use parking_lot::RwLock;
 use rf_core::ical::{self, Event, Occurrence};
+
+const EVERY: Duration = Duration::from_secs(30 * 60);
+const TIMEOUT_MS: u32 = 20_000;
+const MAX_BYTES: usize = 8 * 1024 * 1024;
+static LAST_ALLOWED: AtomicBool = AtomicBool::new(false);
 
 /// The addresses the events are of, and each feed's events (the same order).
 struct State {
@@ -76,11 +82,13 @@ fn naive(d: rf_win::dock::calendar::Date) -> Option<chrono::NaiveDate> {
 /// and stops the fetching.
 pub fn sync(urls_text: &str) {
     let urls = parse_urls(urls_text);
+    let allowed = rf_win::net_policy::calendars_allowed();
+    let policy_changed = LAST_ALLOWED.swap(allowed, Ordering::SeqCst) != allowed;
     let mut st = STATE.write();
-    if st.urls == urls {
+    if st.urls == urls && !policy_changed {
         return;
     }
-    let _generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     let old = std::mem::replace(&mut st.urls, urls.clone());
     st.feeds = urls.iter().enumerate().map(|(i, u)| read_cache(u, i == 0)).collect();
     drop(st);
@@ -90,17 +98,57 @@ pub fn sync(urls_text: &str) {
             let _ = cache_path(old_url, i == 0).map(std::fs::remove_file);
         }
     }
-    // Offline policy: remote calendar network polling is permanently removed (cached local .ics only).
+    if !allowed {
+        return;
+    }
+    for (i, url) in urls.into_iter().enumerate() {
+        let primary = i == 0;
+        let _ = std::thread::Builder::new().name("rf-calendar-feed".into()).spawn(move || {
+            while GENERATION.load(Ordering::SeqCst) == generation && rf_win::net_policy::calendars_allowed() {
+                match fetch(&url) {
+                    Ok(text) => {
+                        let events = ical::parse(&text);
+                        log::info!("calendar: {} events read", events.len());
+                        let updated = {
+                            let mut st = STATE.write();
+                            if GENERATION.load(Ordering::SeqCst) == generation {
+                                if let Some(slot) = st.feeds.get_mut(i) {
+                                    *slot = events;
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if updated {
+                            write_cache(&url, primary, &text);
+                        }
+                    }
+                    Err(e) => log::warn!("calendar: the published calendar could not be fetched: {e:#}"),
+                }
+                for _ in 0..(EVERY.as_secs() / 5) {
+                    if GENERATION.load(Ordering::SeqCst) != generation || !rf_win::net_policy::calendars_allowed() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            }
+        });
+    }
 }
 
 /// `webcal://` is the same address over https.
-#[cfg(test)]
 fn https_of(url: &str) -> Option<String> {
     let lower = url.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("webcal://").map(|_| &url["webcal://".len()..]) {
         return Some(format!("https://{rest}"));
     }
     lower.starts_with("https://").then(|| url.to_string())
+}
+
+fn fetch(url: &str) -> anyhow::Result<String> {
+    let https = https_of(url).ok_or_else(|| anyhow::anyhow!("not an https/webcal URL"))?;
+    rf_win::weather::http_get_calendar(&https, TIMEOUT_MS, MAX_BYTES)
 }
 
 fn url_hash(url: &str) -> u64 {
@@ -127,6 +175,14 @@ fn read_cache(url: &str, primary: bool) -> Vec<Event> {
     match text.split_once('\n') {
         Some((first, rest)) if first.trim_end() == tag(url) => ical::parse(rest),
         _ => Vec::new(),
+    }
+}
+
+fn write_cache(url: &str, primary: bool, text: &str) {
+    if let Some(p) = cache_path(url, primary)
+        && let Err(e) = std::fs::write(&p, format!("{}\n{text}", tag(url)))
+    {
+        log::warn!("cal_feed: failed writing cache {}: {e}", p.display());
     }
 }
 

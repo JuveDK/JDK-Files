@@ -20,8 +20,21 @@ mod trust;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Runtime gate controlled by `Settings::net_allow_ferry` (default: `false`, offline-by-default).
+static FERRY_NET_ALLOWED: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables Ferry mDNS / QUIC networking at runtime.
+pub fn set_network_allowed(allowed: bool) {
+    FERRY_NET_ALLOWED.store(allowed, Ordering::Relaxed);
+}
+
+/// Whether Ferry networking is currently permitted by the user's privacy switch.
+pub fn network_allowed() -> bool {
+    FERRY_NET_ALLOWED.load(Ordering::Relaxed)
+}
 
 /// Incoming connections that may wait for their hello at the same time (see the accept loop).
 const MAX_BEFORE_HELLO: usize = 16;
@@ -186,13 +199,15 @@ pub struct Nearby {
 
 impl Nearby {
     /// Starts listening (and, with `config.discovery`, advertising at [`Visibility::Trusted`] and browsing).
+    /// Blocked unless `set_network_allowed(true)` (or `config.local_only` for loopback unit tests).
     pub fn start(config: Config, listener: Arc<dyn NearbyListener>) -> Result<Arc<Nearby>, NearbyError> {
-        let _ = (config, listener);
-        return Err(NearbyError::Network("offline mode: network disabled".into()));
+        if !config.local_only && !network_allowed() {
+            return Err(NearbyError::Network("offline mode: ferry network switch is off".into()));
+        }
+        Self::start_inner(config, listener)
     }
 
-    #[allow(dead_code)]
-    fn _start_disabled(config: Config, listener: Arc<dyn NearbyListener>) -> Result<Arc<Nearby>, NearbyError> {
+    fn start_inner(config: Config, listener: Arc<dyn NearbyListener>) -> Result<Arc<Nearby>, NearbyError> {
         let net = |e: anyhow::Error| NearbyError::Network(format!("{e:#}"));
         let dir = PathBuf::from(&config.state_dir);
         let me = identity::Identity::load_or_create(&dir).map_err(|e| NearbyError::Io(format!("{e:#}")))?;

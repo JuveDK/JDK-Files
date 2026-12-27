@@ -6920,6 +6920,7 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     let ver = crate::installer::version_full();
     let version = format!("Basado en RustyFiles · {} {ver}", t!("Sürüm:"));
     let pp = *p;
+    let s = cx.global::<Settings>().clone();
     vec![
         about_wordmark(p),
         card(
@@ -6933,8 +6934,51 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             .px_1()
             .text_xs()
             .text_color(p.text_secondary)
-            .child("JDK-Files · Edición optimizada basada en RustyFiles. Sin telemetría ni conexiones externas (solo complementos bajo demanda).")
+            .child("JDK-Files · Edición optimizada basada en RustyFiles. Cero telemetría: controla abajo exactamente qué funciones tienen permiso de red. Las auto-actualizaciones permanecen deshabilitadas permanentemente.")
             .into_any_element(),
+        section(p, "Privacidad y accesos a internet"),
+        card(
+            p,
+            L::Package,
+            "Complementos (Add-ons)",
+            Some("Permite consultar el catálogo oficial, descargar complementos verificados por SHA-256 y abrir su código fuente."),
+            sw("net-allow-addons", p, s.net_allow_addons, |s, v| s.net_allow_addons = v),
+        ),
+        card(
+            p,
+            L::CloudSun,
+            "Clima en el Dock (Open-Meteo)",
+            Some("Permite consultar la temperatura de tu ciudad o ubicación en Open-Meteo desde la isla izquierda del Dock."),
+            sw("net-allow-weather", p, s.net_allow_weather, |s, v| s.net_allow_weather = v),
+        ),
+        card(
+            p,
+            L::CalendarDays,
+            "Calendarios remotos (webcal / .ics)",
+            Some("Permite descargar y sincronizar periódicamente las direcciones de calendario configuradas en el reloj del Dock."),
+            sw("net-allow-calendars", p, s.net_allow_calendars, |s, v| s.net_allow_calendars = v),
+        ),
+        card(
+            p,
+            L::Palette,
+            "Tienda remota de temas",
+            Some("Permite cargar e instalar temas comunitarios (themes.json) desde la página de Complementos."),
+            sw("net-allow-themes-market", p, s.net_allow_themes_market, |s, v| s.net_allow_themes_market = v),
+        ),
+        card(
+            p,
+            L::Send,
+            "Ferry (transferencia mDNS / QUIC en red local)",
+            Some("Permite descubrir otros equipos con JDK-Files / RustyFiles en tu red local y enviar archivos cifrados."),
+            sw("net-allow-ferry", p, s.net_allow_ferry, |s, v| s.net_allow_ferry = v),
+        ),
+        card(
+            p,
+            L::Globe,
+            "Enlaces externos y búsqueda web",
+            Some("Permite abrir enlaces http/https desde documentos, visores y búsqueda rápida en tu navegador predeterminado."),
+            sw("net-allow-external-links", p, s.net_allow_external_links, |s, v| s.net_allow_external_links = v),
+        ),
         section(p, t!("Yardım ve destek")),
         link_row(p, "open-log", L::FolderOpen, t!("Kayıt ve ayar klasörünü aç"), settings::app_dir().map(|d| d.display().to_string()).as_deref(), |_, cx| {
             if let Some(d) = settings::app_dir() {

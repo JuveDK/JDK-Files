@@ -212,6 +212,8 @@ pub struct Keys {
     pub start_pin_layout: u8,
     /// Explicit column count override for the Start panel's pinned grid (`0` = automatic).
     pub start_cols: u8,
+    /// Per-feature network permission switches (reloads dock's `net_policy` live when toggled).
+    pub net_policy: (bool, bool, bool, bool, bool, bool),
     /// The dock's size: the islands, the icons and everything else change with it, so the running dock must read the file again.
     pub size: super::size_pref::DockSizePref,
     /// A dock on every monitor, and which dock shows which app: the running dock opens or closes the other monitors' docks and filters
@@ -295,6 +297,14 @@ impl Keys {
             start_size: s.dock_start_size,
             start_pin_layout: s.dock_start_pin_layout,
             start_cols: s.dock_start_cols,
+            net_policy: (
+                s.net_allow_addons,
+                s.net_allow_weather,
+                s.net_allow_calendars,
+                s.net_allow_themes_market,
+                s.net_allow_ferry,
+                s.net_allow_external_links,
+            ),
             size: s.dock_size,
             all_monitors: s.dock_all_monitors,
             apps_where: s.dock_apps_where,

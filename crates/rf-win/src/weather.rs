@@ -188,15 +188,114 @@ pub fn parse_current(json: &str) -> anyhow::Result<Observation> {
     Ok(Observation { temp_c: t as f32, code: u8::try_from(code).unwrap_or(u8::MAX), is_day: c.is_day.unwrap_or(1) != 0 })
 }
 
-/// Offline stub: weather network access is permanently removed in JDK-Files.
+fn split_https(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("https://")?;
+    let slash = rest.find('/')?;
+    Some((&rest[..slash], &rest[slash..]))
+}
+
+struct WinHttpHandle(*mut std::ffi::c_void);
+
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was returned non-null by a WinHTTP Open/Connect/OpenRequest call.
+            unsafe {
+                let _ = windows::Win32::Networking::WinHttp::WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn nonnull_winhttp(h: *mut std::ffi::c_void, what: &str) -> anyhow::Result<WinHttpHandle> {
+    if h.is_null() {
+        anyhow::bail!("{what}: {}", windows::core::Error::from_thread());
+    }
+    Ok(WinHttpHandle(h))
+}
+
+fn winhttp_get_https(url: &str, timeout_ms: u32, max_body: usize) -> anyhow::Result<String> {
+    use windows::Win32::Networking::WinHttp::{
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpConnect, WinHttpOpen,
+        WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    };
+    use windows::core::{PCWSTR, w};
+    let (host, path) = split_https(url).ok_or_else(|| anyhow::anyhow!("not an https URL: {url}"))?;
+    let (host_w, path_w) = (crate::wide::wide(host), crate::wide::wide(path));
+    let started = std::time::Instant::now();
+    // SAFETY: WinHTTP handles are RAII-wrapped in `WinHttpHandle`, wide strings live across the call,
+    // and buffer slices are sized from `avail` before each read.
+    unsafe {
+        let agent = w!("jdk-files-dock");
+        let mut session = WinHttpOpen(agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
+        if session.is_null() {
+            session = WinHttpOpen(agent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
+        }
+        let session = nonnull_winhttp(session, "WinHttpOpen")?;
+        let t = timeout_ms.min(i32::MAX as u32) as i32;
+        WinHttpSetTimeouts(session.0, t, t, t, t)?;
+        let connection = nonnull_winhttp(WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), 443, 0), "WinHttpConnect")?;
+        let request = nonnull_winhttp(
+            WinHttpOpenRequest(connection.0, w!("GET"), PCWSTR(path_w.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE),
+            "WinHttpOpenRequest",
+        )?;
+        WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
+        let mut status = 0u32;
+        let mut len = size_of::<u32>() as u32;
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status as *mut u32).cast()),
+            &mut len,
+            std::ptr::null_mut(),
+        )?;
+        anyhow::ensure!(status == 200, "{host} answered {status}");
+        let mut body: Vec<u8> = Vec::new();
+        let total_limit = Duration::from_millis(u64::from(timeout_ms) * 3);
+        loop {
+            anyhow::ensure!(started.elapsed() < total_limit, "{host} answered too slowly");
+            let mut avail = 0u32;
+            WinHttpQueryDataAvailable(request.0, &mut avail)?;
+            if avail == 0 {
+                break;
+            }
+            let at = body.len();
+            anyhow::ensure!(at.saturating_add(avail as usize) <= max_body, "the answer of {host} is too big");
+            body.resize(at + avail as usize, 0);
+            let mut got = 0u32;
+            WinHttpReadData(request.0, body[at..].as_mut_ptr().cast(), avail, &mut got)?;
+            body.truncate(at + got as usize);
+            if got == 0 {
+                break;
+            }
+        }
+        Ok(String::from_utf8(body)?)
+    }
+}
+
+/// HTTPS GET for the Dock weather feature, gated by `net_policy::weather_allowed()`.
 pub fn http_get(url: &str, timeout_ms: u32) -> anyhow::Result<String> {
     http_get_limited(url, timeout_ms, MAX_BODY)
 }
 
-/// Offline stub: weather network access is permanently removed in JDK-Files.
+/// HTTPS GET gated by `net_policy::weather_allowed()`.
 pub fn http_get_limited(url: &str, timeout_ms: u32, max_body: usize) -> anyhow::Result<String> {
-    let _ = (url, timeout_ms, max_body);
-    anyhow::bail!("offline mode: network disabled");
+    if !crate::net_policy::weather_allowed() {
+        anyhow::bail!("offline mode: weather network switch is off");
+    }
+    winhttp_get_https(url, timeout_ms, max_body)
+}
+
+/// HTTPS GET for remote published calendars (`webcal://` / `.ics`), gated by `net_policy::calendars_allowed()`.
+pub fn http_get_calendar(url: &str, timeout_ms: u32, max_body: usize) -> anyhow::Result<String> {
+    if !crate::net_policy::calendars_allowed() {
+        anyhow::bail!("offline mode: calendar network switch is off");
+    }
+    winhttp_get_https(url, timeout_ms, max_body)
 }
 
 /// What the dock holds for the weather: the city the user typed and the place it was found at (asked once per city, not every 30

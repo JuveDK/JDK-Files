@@ -1146,13 +1146,14 @@ impl Laid {
 /// is asked about first, with the whole target shown: the text of a link need not match where it goes, and opening it through
 /// the shell would start a program, or send the user's sign-in to the share's host (reported privately).
 pub fn open_link(url: &str, window: &mut Window, cx: &mut App) {
-    let _ = (url, window, cx);
-}
-
-#[allow(dead_code)]
-fn _open_link_disabled(url: &str, window: &mut Window, cx: &mut App) {
+    if !rf_win::net_policy::external_links_allowed() {
+        return;
+    }
     if is_web_link(url) {
-        cx.open_url(url);
+        let target = url.to_string();
+        std::thread::spawn(move || {
+            let _ = rf_win::shell::open(std::path::Path::new(&target));
+        });
         return;
     }
     let target = url.to_string();
@@ -1161,8 +1162,11 @@ fn _open_link_disabled(url: &str, window: &mut Window, cx: &mut App) {
         Some(format!("{}\n\n{url}", crate::t!("Bu bağlantı bir web sayfası değil. Açılınca bir program başlayabilir ya da başka bir bilgisayardaki bir klasöre bağlanılabilir:"))),
         None,
         vec![
-            crate::prompt::Button::new(crate::t!("Aç"), crate::prompt::Kind::Danger, move |_, _, cx| {
-                cx.open_url(&target);
+            crate::prompt::Button::new(crate::t!("Aç"), crate::prompt::Kind::Danger, move |_, _, _| {
+                let t = target.clone();
+                std::thread::spawn(move || {
+                    let _ = rf_win::shell::open(std::path::Path::new(&t));
+                });
                 Ok(())
             }),
             crate::prompt::Button::cancel(),

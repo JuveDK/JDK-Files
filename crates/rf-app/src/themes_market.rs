@@ -10,12 +10,12 @@ use serde::Deserialize;
 
 use crate::addons::{FileRef, Maker};
 
-/// Offline policy: remote theme market downloads are permanently disabled in JDK-Files
-/// (internet access is reserved strictly for Add-ons / Complementos).
-pub const MANIFEST_URL: &str = "";
+pub const MANIFEST_URL: &str = "https://raw.githubusercontent.com/gelenmedya/rustyfiles/main/themes.json";
 
 /// A `theme.toml` is a few KB of colours: a download that goes past this is not one, and is stopped.
 const MAX_FILE: u64 = 256 * 1024;
+/// The theme list's size limit: 8 MB leaves room for large theme catalogues.
+const MAX_LIST: u64 = 8 << 20;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ThemeList {
@@ -51,9 +51,16 @@ impl ThemeInfo {
     }
 }
 
-/// Offline policy: remote theme catalog fetching is permanently disabled in JDK-Files.
+/// Reads the remote theme list when `Settings::net_allow_themes_market` is enabled (blocking: call off UI thread).
 pub fn fetch_list() -> Result<ThemeList, String> {
-    Err("offline mode: network disabled (solo complementos tienen acceso a internet)".into())
+    if !rf_win::net_policy::themes_market_allowed() {
+        return Err("Tienda de temas desactivada en Privacidad y accesos a internet".into());
+    }
+    let from = std::env::var("RUSTYFILES_THEMES_MANIFEST")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| MANIFEST_URL.to_string());
+    serde_json::from_slice(&crate::addons::read_source_max(&from, MAX_LIST)?).map_err(|e| e.to_string())
 }
 
 /// Whether an id may become a folder name (it was read from a list on the internet).
@@ -74,8 +81,10 @@ pub fn installed(id: &str) -> bool {
 /// Brings `info`'s `theme.toml` into `<root>\<id>\`: downloaded, checked against the list's SHA-256, read as a theme (a file that
 /// holds no colour is not one) and only then written. Blocking.
 pub fn install_in(root: &Path, info: &ThemeInfo, cancelled: &dyn Fn() -> bool) -> Result<PathBuf, String> {
-    if info.file.url.starts_with("http://") || info.file.url.starts_with("https://") {
-        return Err("offline mode: network disabled (solo complementos tienen acceso a internet)".into());
+    if (info.file.url.starts_with("http://") || info.file.url.starts_with("https://"))
+        && !rf_win::net_policy::themes_market_allowed()
+    {
+        return Err("Tienda de temas desactivada en Privacidad y accesos a internet".into());
     }
     if !valid_id(&info.id) {
         return Err(format!("the list names a theme id that is no plain name: {:?}", info.id));

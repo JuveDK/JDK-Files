@@ -501,6 +501,9 @@ fn proxy_url(server: &str) -> Option<String> {
 
 /// Reads the list (blocking: call it off the UI thread).
 pub fn fetch_manifest() -> Result<Manifest, String> {
+    if !rf_win::net_policy::addons_allowed() {
+        return Err("Complementos desactivados en Privacidad y accesos a internet".into());
+    }
     let from = std::env::var("RUSTYFILES_ADDONS_MANIFEST").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| MANIFEST_URL.to_string());
     serde_json::from_slice(&read_source(&from)?).map_err(|e| e.to_string())
 }
@@ -514,6 +517,9 @@ pub(crate) fn read_source(from: &str) -> Result<Vec<u8>, String> {
 /// and the store's theme list (1.17 MB) came out as "EOF while parsing a string".
 pub(crate) fn read_source_max(from: &str, max: u64) -> Result<Vec<u8>, String> {
     if from.starts_with("http://") || from.starts_with("https://") {
+        if !rf_win::net_policy::addons_allowed() && !rf_win::net_policy::themes_market_allowed() {
+            return Err("Acceso a internet desactivado en Privacidad y accesos a internet".into());
+        }
         let resp = agent().get(from).call().map_err(|e| e.to_string())?;
         if resp.status().as_u16() != 200 {
             return Err(format!("HTTP {}", resp.status().as_u16()));

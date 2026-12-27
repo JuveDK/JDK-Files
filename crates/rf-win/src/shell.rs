@@ -64,7 +64,21 @@ fn off_ui<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 }
 
 fn exec(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Result<()> {
-    off_ui(|| exec_here(path, verb, args))
+    off_ui(|| exec_here(path, verb, args, false))
+}
+
+/// Opens an HTTP/HTTPS link from the official Add-ons page when either `net_allow_addons`
+/// or `net_allow_external_links` is enabled in the privacy policy.
+pub fn open_addon_url(url: &str) -> anyhow::Result<()> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        anyhow::bail!("unsupported add-on URL scheme");
+    }
+    if !(crate::net_policy::addons_allowed() || crate::net_policy::external_links_allowed()) {
+        anyhow::bail!("offline mode: add-on links blocked");
+    }
+    let target = std::path::PathBuf::from(trimmed);
+    off_ui(|| exec_here(&target, None, None, true))
 }
 
 fn is_blocked_external_target(path: &Path) -> bool {
@@ -81,8 +95,8 @@ fn is_blocked_external_target(path: &Path) -> bool {
         || lower.starts_with("www.")
 }
 
-fn exec_here(path: &Path, verb: Option<&str>, args: Option<&str>) -> anyhow::Result<()> {
-    if is_blocked_external_target(path) {
+fn exec_here(path: &Path, verb: Option<&str>, args: Option<&str>, allow_external: bool) -> anyhow::Result<()> {
+    if !allow_external && is_blocked_external_target(path) && !crate::net_policy::external_links_allowed() {
         anyhow::bail!("offline mode: external URI blocked ({})", path.display());
     }
     ensure_com();

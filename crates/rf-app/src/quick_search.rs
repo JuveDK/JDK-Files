@@ -906,12 +906,13 @@ pub(crate) fn file_name(p: &Path) -> String {
 
 /// Recognizes a whole web address without turning a file name or search phrase into a URL.
 fn direct_web_url(query: &str) -> Option<String> {
-    let _ = query;
-    None
+    if !rf_win::net_policy::external_links_allowed() {
+        return None;
+    }
+    direct_web_url_inner(query)
 }
 
-#[allow(dead_code)]
-fn _direct_web_url_disabled(query: &str) -> Option<String> {
+fn direct_web_url_inner(query: &str) -> Option<String> {
     let query = query.trim();
     if query.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
         return None;
@@ -1107,7 +1108,23 @@ pub(crate) fn search_local(query: &str, engine: WebSearch, with_bookmarks: bool)
         b.sort_by_key(|i| std::cmp::Reverse(i.score));
         items.extend(b.into_iter().take(MAX_BOOKMARKS));
     }
-    let _ = engine;
+    if rf_win::net_policy::external_links_allowed() {
+        let trimmed = query.trim();
+        let engine_name = match engine {
+            WebSearch::Google => "Google",
+            WebSearch::Bing => "Bing",
+            WebSearch::DuckDuckGo => "DuckDuckGo",
+            WebSearch::Brave => "Brave",
+            WebSearch::Yandex => "Yandex",
+        };
+        items.push(Item {
+            score: 0,
+            title: trimmed.to_string(),
+            detail: engine_name.to_string(),
+            section: Section::Web,
+            target: Target::Web { query: trimmed.to_string() },
+        });
+    }
     items
 }
 
@@ -1666,7 +1683,12 @@ enum How {
 }
 
 fn open_url(url: String) {
-    let _ = url;
+    if !rf_win::net_policy::external_links_allowed() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = rf_win::shell::open(std::path::Path::new(&url));
+    });
 }
 
 /// Whether the search window stays after losing the foreground: it has it again (`front`, the window in front after the wait, is

@@ -235,7 +235,7 @@ const FIELD_NAMES: &[&str] = &[
     "dock_search_hypersearch", "dock_tray_compact", "dock_tray_two_rows", "dock_scroll_volume", "dock_scroll_volume_overall", 
     "dock_magnify", "dock_hover_previews", "dock_preview_middle_close", "dock_app_menu", 
     "dock_gap_menu", "dock_thin_when_maximized", "dock_compact_when_thin", "dock_window_title_size", "dock_pins_main_only", 
-    "dock_start_recommended", "dock_power_skip_confirmation", "dock_start_grow", "dock_start_size", "dock_start_pin_layout", "dock_start_cols", "dock_size", "dock_all_monitors", "shell_clip_panel", 
+    "dock_start_recommended", "dock_power_skip_confirmation", "dock_start_grow", "dock_start_size", "dock_start_pin_layout", "dock_start_cols", "net_allow_addons", "net_allow_weather", "net_allow_calendars", "net_allow_themes_market", "net_allow_ferry", "net_allow_external_links", "dock_size", "dock_all_monitors", "shell_clip_panel", 
     "dock_apps_where", "shell_desktop_cover", "shell_win_key", "shell_own_switcher", 
     "shell_tray_host", "shell_hide_taskbar", "shell_taskbar_fully_hidden", "dock_minimize_flight", "dock_window_shatter", "dock_window_shatter_style", "context_menu_radial", "radial_max_icons", "radial_scale", "radial_icon_size", "radial_backdrop", "radial_bg_opacity", "radial_ring_opacity", "radial_icon_style", "radial_icon_color", "radial_ring_color", "radial_bg_color", "radial_anim", "radial_anim_ms", "radial_show_labels", "radial_show_quick", "radial_show_submenus", "radial_show_more", "radial_hidden_icons", "dock_radial_taskbar", "dock_radial_trigger",
     "snip_autosave", "dock_one_switch", "parts_unnamed_in_old_file", "desktop_icon_this_pc", 
@@ -298,7 +298,7 @@ const FIELDS_ON: &[(Sub, &[&str])] = &[
     (Sub::Developer, &["git_integration", "git_path", "ide_button", "ide_path", "state_api", "terminal_path", "terminal_profile", "terminal_arguments", "text_editor_path"]),
     (Sub::Diagnostics, &[]),
     (Sub::Speed, &[]),
-    (Sub::About, &["auto_update", "beta_updates"]),
+    (Sub::About, &["auto_update", "beta_updates", "net_allow_addons", "net_allow_calendars", "net_allow_external_links", "net_allow_ferry", "net_allow_themes_market", "net_allow_weather"]),
 ];
 
 #[cfg(test)]
