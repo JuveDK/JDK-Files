@@ -33,16 +33,15 @@ use super::panel::Side;
 use super::startpage;
 
 /// Opening takes this long (ms) from the island to the panel.
-pub const OPEN_MS: u32 = 220;
+pub const OPEN_MS: u32 = 130;
 /// Closing takes this long (ms) from the panel back to the island.
-pub const CLOSE_MS: u32 = 160;
+pub const CLOSE_MS: u32 = 100;
 /// The panel's content starts to appear at this `s` and is whole at 1.
-pub const CONTENT_FADE_START: f32 = 0.5;
+pub const CONTENT_FADE_START: f32 = 0.15;
 /// The longest the clock waits for a glass the engine has ACCEPTED and is still starting (ms), before it gives the engine up and starts
 /// with the plain fill. It is a net for an engine that neither runs nor fails: the wait normally ends at the engine's own signal (its
-/// first frame presented), a few ms to a few tens of ms after the panel is shown. During the wait the island is on the screen exactly as
-/// it was, so a slow engine costs the press some delay and never a frame of the dark box.
-pub const ARM_ENGINE_MAX_MS: u64 = 1000;
+/// first frame presented), a few ms to a few tens of ms after the panel is shown. Kept tight so a slow GPU/driver never feels laggy.
+pub const ARM_ENGINE_MAX_MS: u64 = 140;
 
 /// What the Start panel gives up when it grows out of the left island: its own bottom row (the line above it and the 64 px row with the
 /// account, the gear and the power button). The glass's bottom row is the island's row then (the logo, the search field and the
@@ -775,47 +774,50 @@ mod tests {
     }
 
     #[test]
-    fn opening_takes_220_ms_and_closing_160() {
+    fn opening_takes_open_ms_and_closing_close_ms() {
         let mut m = Motion::closed();
         assert!(m.settled(0) && m.s_at(10_000) == 0.0);
         m.open(1_000, true);
         assert!(m.is_opening() && !m.settled(1_000));
         assert_eq!(m.s_at(1_000), 0.0);
-        assert!((m.s_at(1_110) - 0.5).abs() < 1e-5);
-        assert_eq!(m.remaining_ms(1_000), 220);
-        assert_eq!(m.remaining_ms(1_110), 110);
-        assert!(!m.settled(1_219));
-        assert!(m.settled(1_220) && m.s_at(1_220) == 1.0 && m.s_at(5_000) == 1.0);
-        assert_eq!(m.remaining_ms(1_220), 0);
+        assert!((m.s_at(1_000 + u64::from(OPEN_MS) / 2) - 0.5).abs() < 1e-5);
+        assert_eq!(m.remaining_ms(1_000), OPEN_MS);
+        assert_eq!(m.remaining_ms(1_000 + u64::from(OPEN_MS) / 2), OPEN_MS / 2);
+        assert!(!m.settled(1_000 + u64::from(OPEN_MS) - 1));
+        assert!(m.settled(1_000 + u64::from(OPEN_MS)) && m.s_at(1_000 + u64::from(OPEN_MS)) == 1.0 && m.s_at(5_000) == 1.0);
+        assert_eq!(m.remaining_ms(1_000 + u64::from(OPEN_MS)), 0);
         m.close(2_000, true);
         assert!(!m.is_opening() && m.s_at(2_000) == 1.0);
-        assert!((m.s_at(2_080) - 0.5).abs() < 1e-5);
-        assert_eq!(m.remaining_ms(2_000), 160);
-        assert!(!m.settled(2_159) && m.settled(2_160) && m.s_at(2_160) == 0.0);
+        assert!((m.s_at(2_000 + u64::from(CLOSE_MS) / 2) - 0.5).abs() < 1e-5);
+        assert_eq!(m.remaining_ms(2_000), CLOSE_MS);
+        assert!(!m.settled(2_000 + u64::from(CLOSE_MS) - 1) && m.settled(2_000 + u64::from(CLOSE_MS)) && m.s_at(2_000 + u64::from(CLOSE_MS)) == 0.0);
     }
 
     #[test]
     fn a_reversal_turns_where_it_is_and_goes_back_the_way_it_came() {
         let mut m = Motion::closed();
         m.open(0, true);
-        let s = m.s_at(110);
-        m.close(110, true);
-        assert_eq!(m.s_at(110), s, "no jump at the turn");
-        // it takes the closing speed back: half way up takes 80 ms down
-        assert_eq!(m.remaining_ms(110), 80);
-        assert!(m.settled(190) && !m.settled(189));
-        // turned again part of the way down: no jump, and the rest of the way up is the rest of 220 ms
+        let half_open = u64::from(OPEN_MS) / 2;
+        let s = m.s_at(half_open);
+        m.close(half_open, true);
+        assert_eq!(m.s_at(half_open), s, "no jump at the turn");
+        // it takes the closing speed back: half way up takes half of CLOSE_MS down
+        assert_eq!(m.remaining_ms(half_open), CLOSE_MS / 2);
+        let back_home = half_open + u64::from(CLOSE_MS) / 2;
+        assert!(m.settled(back_home) && !m.settled(back_home - 1));
+        // turned again part of the way down: no jump, and the rest of the way up is the rest of OPEN_MS
         m.close(1_000, true);
         m.open(1_000, true);
         m.close(2_000, true);
-        let down = m.s_at(2_040);
+        let quarter_close = u64::from(CLOSE_MS) / 4;
+        let down = m.s_at(2_000 + quarter_close);
         assert!((down - 0.75).abs() < 1e-5);
-        m.open(2_040, true);
-        assert_eq!(m.s_at(2_040), down);
-        assert_eq!(m.remaining_ms(2_040), 55);
+        m.open(2_000 + quarter_close, true);
+        assert_eq!(m.s_at(2_000 + quarter_close), down);
+        assert_eq!(m.remaining_ms(2_000 + quarter_close), ((1.0 - down) * OPEN_MS as f32).ceil() as u32);
         // and the glass is continuous across a turn (a pure function of s)
         let (_, _, spec) = setup(1.5, 1.2, Side::Left);
-        assert_eq!(spec.at(m.s_at(2_040)), spec.at(down));
+        assert_eq!(spec.at(m.s_at(2_000 + quarter_close)), spec.at(down));
     }
 
     #[test]
@@ -915,20 +917,22 @@ mod tests {
     fn a_growth_runs_its_life_arming_running_home() {
         let mut r = Run::new(true);
         assert_eq!((r.phase, r.s_at(5_000), r.moving(5_000), r.is_opening()), (Phase::Arming, 0.0, false, false), "the island until the glass runs");
-        assert_eq!(r.start(1_000), 220);
+        assert_eq!(r.start(1_000), OPEN_MS);
         assert_eq!(r.phase, Phase::Running);
-        assert!(r.moving(1_100) && r.is_opening() && !r.is_closing());
-        assert_eq!(r.settle(1_100), Arrival::Late { remaining_ms: 120 });
-        assert_eq!(r.settle(1_220), Arrival::Opened);
-        assert!(!r.moving(1_220) && r.phase == Phase::Running, "opened: nothing asks for another frame, the phase stays");
+        let mid_open = 1_000 + u64::from(OPEN_MS) - 30;
+        assert!(r.moving(mid_open) && r.is_opening() && !r.is_closing());
+        assert_eq!(r.settle(mid_open), Arrival::Late { remaining_ms: 30 });
+        assert_eq!(r.settle(1_000 + u64::from(OPEN_MS)), Arrival::Opened);
+        assert!(!r.moving(1_000 + u64::from(OPEN_MS)) && r.phase == Phase::Running, "opened: nothing asks for another frame, the phase stays");
         assert_eq!(r.s_at(9_999), 1.0);
         // put away: the clock turns, the window stays until it has arrived and the deadline has seen it
-        assert_eq!(r.begin_close(2_000), Shrink::Shrinking { from: 1.0, remaining_ms: 160 });
-        assert!(r.is_closing() && r.moving(2_100));
-        assert_eq!(r.settle(2_100), Arrival::Late { remaining_ms: 60 });
+        assert_eq!(r.begin_close(2_000), Shrink::Shrinking { from: 1.0, remaining_ms: CLOSE_MS });
+        let mid_close = 2_000 + u64::from(CLOSE_MS) - 40;
+        assert!(r.is_closing() && r.moving(mid_close));
+        assert_eq!(r.settle(mid_close), Arrival::Late { remaining_ms: 40 });
         assert_eq!(r.phase, Phase::Running);
-        assert_eq!(r.settle(2_160), Arrival::Home);
-        assert_eq!((r.phase, r.s_at(2_160), r.moving(2_160)), (Phase::Closed, 0.0, false));
+        assert_eq!(r.settle(2_000 + u64::from(CLOSE_MS)), Arrival::Home);
+        assert_eq!((r.phase, r.s_at(2_000 + u64::from(CLOSE_MS)), r.moving(2_000 + u64::from(CLOSE_MS))), (Phase::Closed, 0.0, false));
         assert_eq!(r.settle(2_500), Arrival::Idle, "nothing ends twice");
         assert_eq!(r.begin_close(2_500), Shrink::Nothing, "home already: the window may go at once");
     }
@@ -939,23 +943,24 @@ mod tests {
         let (_, _, spec) = setup(1.25, 1.0, Side::Left);
         let mut r = Run::new(true);
         r.start(0);
-        r.settle(220);
+        r.settle(u64::from(OPEN_MS));
         assert!(matches!(r.begin_close(1_000), Shrink::Shrinking { .. }));
-        let at_turn = r.s_at(1_080);
+        let half_close = 1_000 + u64::from(CLOSE_MS) / 2;
+        let at_turn = r.s_at(half_close);
         assert!((at_turn - 0.5).abs() < 1e-5);
-        let again = r.reopen(1_080, true);
+        let again = r.reopen(half_close, true);
         assert!(r.is_opening() && !r.is_closing());
-        assert_eq!(r.s_at(1_080), at_turn, "no jump at the turn");
-        assert_eq!(spec.at(r.s_at(1_080)), spec.at(at_turn));
+        assert_eq!(r.s_at(half_close), at_turn, "no jump at the turn");
+        assert_eq!(spec.at(r.s_at(half_close)), spec.at(at_turn));
         match again {
             Again::TurnedBack { from, remaining_ms } => {
                 assert_eq!(from, at_turn);
-                assert_eq!(remaining_ms, 110, "the rest of the way up is the rest of 220 ms");
+                assert_eq!(remaining_ms, OPEN_MS / 2, "the rest of the way up is the rest of OPEN_MS");
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(r.reopen(1_081, true), Again::Same, "pressed while it opens: nothing turns");
-        assert_eq!(r.settle(1_190), Arrival::Opened);
+        assert_eq!(r.reopen(half_close + 1, true), Again::Same, "pressed while it opens: nothing turns");
+        assert_eq!(r.settle(half_close + u64::from(OPEN_MS) / 2), Arrival::Opened);
         // it had come home and the window was about to go when the button was pressed: it starts again from the island
         let mut h = Run::new(true);
         h.start(0);
@@ -1049,13 +1054,12 @@ mod tests {
     /// rule `arm_done(false, 90)` was true: a 90 ms start of the engine showed the box.
     #[test]
     fn a_slow_engine_never_gets_the_island_put_away_from_under_it() {
-        for waited in [0, 8, 90, 91, 200, 500, ARM_ENGINE_MAX_MS - 1] {
+        for waited in [0, 8, 90, 91, ARM_ENGINE_MAX_MS - 1] {
             assert!(!arm_done(Engine::Starting, waited), "{waited} ms and the engine is still starting");
         }
-        // only the net (an engine that neither runs nor fails for a whole second) starts it with the plain fill, and the longest wait is
-        // the one the docs and the log promise
+        // only the net (an engine that neither runs nor fails) starts it with the plain fill
         assert!(arm_done(Engine::Starting, ARM_ENGINE_MAX_MS));
-        assert_eq!(ARM_ENGINE_MAX_MS, 1000);
+        assert_eq!(ARM_ENGINE_MAX_MS, 140);
     }
 
     /// The glass of a panel that grows out of the left island is one row shorter than the panel was: the line and the 64 px row are

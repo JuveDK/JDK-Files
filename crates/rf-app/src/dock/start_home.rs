@@ -20,11 +20,14 @@ use crate::dock::cc_model::Words;
 const AVATAR: f32 = 28.0;
 
 /// A recommended entry as the panel draws it: what it opens and its second line, worked out when the reading came.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct RecEntry {
     pub pick: Pick,
     pub line: SharedString,
 }
+
+/// Skip rescanning `%APPDATA%\Microsoft\Windows\Recent` on rapid reopens within this window.
+const RECS_FRESH_FOR: Duration = Duration::from_secs(15);
 
 /// The picture cache's key of a recommended document.
 pub(super) fn rec_key(path: &std::path::Path) -> String {
@@ -88,28 +91,39 @@ impl StartView {
         self.icons.retain(|k| keep_icon_on_hide(k, &now));
     }
 
-    /// Starts reading the recommended entries for this opening (the setting is read now). The entries of the last opening are put away
-    /// first: a file that was deleted since must not be shown, not even for the moment the reading takes.
+    /// Starts reading the recommended entries for this opening (or background pre-warm). Keeps
+    /// cached entries visible while refreshing in the background to eliminate layout pop-in, and
+    /// skips redundant disk scans when reopening within [`RECS_FRESH_FOR`].
     pub(super) fn load_recs(&mut self, cx: &mut Context<Self>) {
         self.recs_wanted = !self.overview && cx.global::<Settings>().dock_start_recommended;
-        self.recs.clear();
-        self._recs_task = None;
         if !self.recs_wanted {
+            self.recs.clear();
             self.recs_loaded = true;
+            self.recs_at = None;
+            self._recs_task = None;
             return;
         }
-        self.recs_loaded = false;
+        if self.recs_loaded && self.recs_at.is_some_and(|t| t.elapsed() < RECS_FRESH_FOR) {
+            return;
+        }
+        self._recs_task = None;
+        if self.recs.is_empty() && !self.recs_loaded {
+            self.recs_loaded = false;
+        }
         let work = cx.background_spawn(async move { read_recs() });
         self._recs_task = Some(cx.spawn(async move |this, cx| {
             let read = work.await;
             let _ = this.update(cx, |me, cx| {
-                if !me.shown {
-                    return;
-                }
                 let words = Words::current();
-                me.recs = read.into_iter().map(|(pick, date)| RecEntry { line: rec_line(pick.when, &date, words).into(), pick }).collect();
+                let next: Vec<RecEntry> = read.into_iter().map(|(pick, date)| RecEntry { line: rec_line(pick.when, &date, words).into(), pick }).collect();
+                let changed = me.recs != next || !me.recs_loaded;
+                me.recs = next;
                 me.recs_loaded = true;
-                cx.notify();
+                me.recs_at = Some(Instant::now());
+                me.prewarm_visible_icons(cx);
+                if me.shown && changed {
+                    cx.notify();
+                }
             });
         }));
     }

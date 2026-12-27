@@ -3054,6 +3054,12 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     super::notif_banner::start(cx);
     rf_win::dock::game_timer::set_high_res_timer(true);
     sync_radial_taskbar(cx);
+    // Pre-warm the Start panel shortly after boot so the very first Windows-key/Start click opens instantly.
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(Duration::from_millis(1_200)).await;
+        cx.update(super::panel::prewarm_start);
+    })
+    .detach();
     // The other programs' tray icons (nothing at all without a tray source: see tray_source.rs). After the setup job above has been queued:
     // the strip asks for a wider right island at once, and that placement must come after the first one, which was worked out for the
     // island without a strip and would otherwise be the last word.

@@ -568,13 +568,13 @@ pub fn shown(cx: &mut App) {
         return;
     }
     let hwnd = g.hwnd;
-    if glass_running(hwnd) {
+    if grow::arm_done(engine(hwnd), 0) {
         start_clock(cx);
         return;
     }
     let task = cx.spawn(async move |cx| {
         loop {
-            cx.background_executor().timer(Duration::from_millis(8)).await;
+            cx.background_executor().timer(Duration::from_millis(4)).await;
             if cx.update(arm_step) {
                 break;
             }

@@ -222,6 +222,7 @@ pub struct StartView {
     recs: Vec<home::RecEntry>,
     recs_wanted: bool,
     recs_loaded: bool,
+    recs_at: Option<Instant>,
     _recs_task: Option<Task<()>>,
 
     // the interface
@@ -288,6 +289,7 @@ pub struct StartView {
 
     icons: IconCache,
     icon_scale: f32,
+    prewarm_icons_running: bool,
     _subs: Vec<Subscription>,
 
     /// Drag and drop: a press that may become a drag, the drag itself (`start_drag.rs`).
@@ -583,6 +585,7 @@ impl StartView {
             recs: Vec::new(),
             recs_wanted: true,
             recs_loaded: false,
+            recs_at: None,
             _recs_task: None,
             input,
             placeholder_short: false,
@@ -629,6 +632,7 @@ impl StartView {
             auto_started: None,
             icons: IconCache::default(),
             icon_scale: 0.0,
+            prewarm_icons_running: false,
             _subs: subs,
             drag: drag::DragState::default(),
             detail: detail::Detail::default(),
@@ -659,6 +663,16 @@ impl StartView {
     }
 
     // ------------------------------------------------------------------ opening and closing (called by panel.rs)
+
+    /// Background pre-warm invoked shortly after dock boot: loads apps, pins, user info, recent
+    /// items and first-page icons while the window stays hidden so the first Start click is instant.
+    pub(super) fn prewarm(&mut self, cx: &mut Context<Self>) {
+        self.icon_scale = cx.global::<Env>().scale;
+        self.dims = dims(cx);
+        self.overview = cx.global::<Settings>().dock_start_app_overview;
+        self.load_data(cx);
+        self.load_recs(cx);
+    }
 
     /// The panel is about to be shown: start from a clean state and begin easing in.
     pub fn on_open(&mut self, _dark: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -869,28 +883,43 @@ impl StartView {
             let (list, sorted, pins, user, avatar) = work.await;
             let _ = this.update(cx, |me, cx| {
                 me.loading = false;
+                let mut changed = false;
                 if let Some(u) = user {
-                    me.user = u;
+                    if me.user != u {
+                        me.user = u;
+                        changed = true;
+                    }
                 }
                 if let Some(picture) = avatar {
                     // (also when there is none: the registry is not asked again at every opening)
                     me.avatar_px = avatar_px;
                     me.avatar = picture.and_then(icons::to_image);
+                    changed = true;
                 }
                 me.source = Some(list);
+                let mut pins_or_apps_changed = false;
                 if let Some((v, rows)) = sorted {
                     me.apps_ready = !v.is_empty();
                     me.apps_failed = v.is_empty();
                     me.apps = Arc::new(v);
                     me.rows = rows;
+                    pins_or_apps_changed = true;
+                    changed = true;
                 }
                 if let Some((p, mtime)) = pins {
                     me.pins = p;
                     me.pins_loaded = true;
                     me.pins_mtime = mtime;
+                    pins_or_apps_changed = true;
+                    changed = true;
                 }
-                me.rebuild_pin_cells();
-                cx.notify();
+                if pins_or_apps_changed || (me.pin_cells.is_empty() && !me.pins.pins.is_empty()) {
+                    me.rebuild_pin_cells();
+                }
+                me.prewarm_visible_icons(cx);
+                if me.shown && (changed || !me.apps_ready) {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1822,6 +1851,109 @@ impl StartView {
 
     fn icon_px(&self, logical: f32) -> u32 {
         (logical * self.icon_scale.max(1.0)).ceil() as u32
+    }
+
+    fn queue_icon_job(&mut self, key: String, src: IconSource, px_size: u32, now: Instant, jobs: &mut Vec<(String, IconSource, u32)>) {
+        if self.icons.get(&key).is_none() && self.icons.start_loading(&key, now) {
+            jobs.push((key, src, px_size));
+        }
+    }
+
+    fn collect_pin_icon_jobs(&mut self, now: Instant, jobs: &mut Vec<(String, IconSource, u32)>) {
+        if !self.apps_ready || self.pin_cells.is_empty() {
+            return;
+        }
+        let cap = (self.dims.cols * 6).max(36).min(self.pin_cells.len());
+        let tile_px = self.icon_px(self.dims.tile_icon);
+        let logical = self.dims.tile_icon;
+        let mini_px = self.icon_px((logical - 2.0 * (logical / 12.0) - (logical / 18.0)) / 2.0);
+        let mut pending: Vec<(String, IconSource, u32)> = Vec::new();
+        for i in 0..cap {
+            if let Some(folder) = self.pin_folders.get(i).and_then(Option::as_ref) {
+                for &a in folder.apps.iter().take(4) {
+                    if let Some(app) = self.apps.get(a) {
+                        pending.push((format!("app:{}@{mini_px}", app.id), IconSource::Packaged(app.id.to_owned()), mini_px));
+                    }
+                }
+            } else if let Some(app) = self.pin_cells.get(i).and_then(|&a| self.apps.get(a)) {
+                pending.push((format!("app:{}@{tile_px}", app.id), IconSource::Packaged(app.id.to_owned()), tile_px));
+            }
+        }
+        for (key, src, px_size) in pending {
+            self.queue_icon_job(key, src, px_size, now, jobs);
+        }
+    }
+
+    fn collect_rec_icon_jobs(&mut self, now: Instant, jobs: &mut Vec<(String, IconSource, u32)>) {
+        if !self.recs_wanted || self.recs.is_empty() {
+            return;
+        }
+        let rec_px = self.icon_px(32.0);
+        let pending: Vec<(String, IconSource, u32)> = self
+            .recs
+            .iter()
+            .take(page::REC_MAX)
+            .map(|entry| match &entry.pick.source {
+                rf_win::dock::startrecent::Source::File(p) => (format!("{}@{rec_px}", home::rec_key(p)), IconSource::File(p.to_path_buf()), rec_px),
+                rf_win::dock::startrecent::Source::App(id) => (format!("app:{id}@{rec_px}"), IconSource::Packaged(id.to_owned()), rec_px),
+            })
+            .collect();
+        for (key, src, px_size) in pending {
+            self.queue_icon_job(key, src, px_size, now, jobs);
+        }
+    }
+
+    /// Batch-decodes icons for the first page of pinned tiles, folder mini-icons and recommended
+    /// entries on background workers so opening Start paints all icons at once instead of
+    /// triggering dozens of cascading per-icon repaints.
+    pub(super) fn prewarm_visible_icons(&mut self, cx: &mut Context<Self>) {
+        if self.prewarm_icons_running {
+            return;
+        }
+        if self.icon_scale <= 0.0 {
+            self.icon_scale = cx.global::<Env>().scale;
+        }
+        let now = Instant::now();
+        let mut jobs: Vec<(String, IconSource, u32)> = Vec::new();
+        self.collect_pin_icon_jobs(now, &mut jobs);
+        self.collect_rec_icon_jobs(now, &mut jobs);
+        if jobs.is_empty() {
+            return;
+        }
+        self.prewarm_icons_running = true;
+        cx.spawn(async move |this, cx| {
+            let mut results: Vec<(String, Option<rf_win::thumbs::Bgra>)> = Vec::with_capacity(jobs.len());
+            let mut it = jobs.into_iter();
+            loop {
+                let wave: Vec<_> = it.by_ref().take(4).collect();
+                if wave.is_empty() {
+                    break;
+                }
+                let tasks: Vec<_> = wave
+                    .into_iter()
+                    .map(|(k, src, px_size)| {
+                        cx.background_executor().spawn(async move {
+                            let srcs = [src];
+                            (k, icons::load_bgra(&srcs, px_size))
+                        })
+                    })
+                    .collect();
+                for t in tasks {
+                    results.push(t.await);
+                }
+            }
+            let finished_at = Instant::now();
+            let _ = this.update(cx, |me, cx| {
+                me.prewarm_icons_running = false;
+                for (k, bgra) in results {
+                    let _ = me.icons.finish(&k, bgra.and_then(icons::to_image), finished_at);
+                }
+                if me.shown {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// The picture for `key` if it has arrived (a first-letter box until then); starts loading it when nobody has.

@@ -111,7 +111,7 @@ fn scrub(handle: &WindowHandle<NotifView>, cx: &mut App) {
 
 // ---------------------------------------------------------------- making them
 
-fn has_slot(id: PanelId, cx: &App) -> bool {
+pub(super) fn has_slot(id: PanelId, cx: &App) -> bool {
     panel(cx).is_some_and(|p| p.slot(id).is_some())
 }
 

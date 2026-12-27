@@ -288,6 +288,23 @@ fn create_start(cx: &mut App) -> bool {
     true
 }
 
+/// Pre-creates the hidden Start panel window and pre-loads its app list, pins, recent items and
+/// first-page icons shortly after dock startup so the very first Start press opens immediately.
+pub fn prewarm_start(cx: &mut App) {
+    if !cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_own_start) {
+        return;
+    }
+    if more::has_slot(PanelId::START, cx) || more::is_making(PanelId::START) {
+        return;
+    }
+    if create_start(cx)
+        && let Some(view) = panel(cx).and_then(|p| p.start.clone())
+    {
+        view.update(cx, |v, cx| v.prewarm(cx));
+        log::info!("dock: start panel pre-warmed in background");
+    }
+}
+
 // ---------------------------------------------------------------- the control centre
 
 struct CcHooks {
@@ -610,7 +627,8 @@ fn open_panel(id: PanelId, cx: &mut App) {
     let Some(glass) = host::current_glass_rect(kind, cx) else { return };
     let dark = dark_now(&island);
     // A panel that grows out of its island (with the setting on) has a window as big as the grown glass; see grow_host.rs.
-    let size = hooks.size(cx);
+    let size_before = hooks.size(cx);
+    let size = size_before;
     let panel_rect = centred_for_start(kind, geo::place_on_edge(glass, size, scale, side, work, host::dock_edge(cx)), work, cx);
     // (not where the grown glass would lie under another island: that screen opens the panel the ordinary way, see `grow_host::fits`)
     let grow_cfg = grow_host::config(id, kind, cx).filter(|_| !host::vertical(cx)).filter(|cfg| grow_host::fits(*cfg, glass, panel_rect, scale, cx));
@@ -621,12 +639,12 @@ fn open_panel(id: PanelId, cx: &mut App) {
     };
     // pressed again while the panel shrinks back into its island: the motion turns round and the panel keeps what it shows
     let reversal = grow_cfg.is_some() && grow_host::is_closing(id, cx);
-    let grown = grow_cfg.and_then(|cfg| grow_host::prepare(grow_host::Prep { id, cfg, side, island_glass: glass, panel: panel_rect, hwnd, island: island.clone(), dark, scale }, cx));
+    let mut grown = grow_cfg.and_then(|cfg| grow_host::prepare(grow_host::Prep { id, cfg, side, island_glass: glass, panel: panel_rect, hwnd, island: island.clone(), dark, scale }, cx));
     // (the setting was switched off while this panel was still shrinking: the growth is over, the window opens as an ordinary one)
     if grow_cfg.is_none() && grow_host::active_for(id, cx) {
         grow_host::abort(cx);
     }
-    let rect = grown.unwrap_or(panel_rect);
+    let mut rect = grown.unwrap_or(panel_rect);
     let content = content_of(id, grown, panel_rect, side);
     // another panel is open: it goes at once (no easing: this one takes its place)
     if let Some(o) = other {
@@ -667,12 +685,12 @@ fn open_panel(id: PanelId, cx: &mut App) {
     } else {
         hooks.on_open(dark, cx);
     }
-    // the rectangle again: opening may have changed what the panel wants to show (its height)
-    let size = hooks.size(cx);
-    let panel_rect = placed(kind, glass, grow_cfg.map_or(size, |cfg| grow_host::panel_size(cfg, size)), scale, side, work, grow_cfg.is_some(), cx);
-    let grown = grow_cfg.and_then(|cfg| grow_host::prepare(grow_host::Prep { id, cfg, side, island_glass: glass, panel: panel_rect, hwnd, island: island.clone(), dark, scale }, cx));
-    let rect = grown.unwrap_or(panel_rect);
-    {
+    // Recompute geometry only if `on_open` actually changed the panel's desired size.
+    let size_after = hooks.size(cx);
+    if size_after != size_before {
+        let panel_rect = placed(kind, glass, grow_cfg.map_or(size_after, |cfg| grow_host::panel_size(cfg, size_after)), scale, side, work, grow_cfg.is_some(), cx);
+        grown = grow_cfg.and_then(|cfg| grow_host::prepare(grow_host::Prep { id, cfg, side, island_glass: glass, panel: panel_rect, hwnd, island: island.clone(), dark, scale }, cx));
+        rect = grown.unwrap_or(panel_rect);
         let p = cx.global_mut::<PanelHost>();
         p.rect = rect;
         p.content = content_of(id, grown, panel_rect, side);
