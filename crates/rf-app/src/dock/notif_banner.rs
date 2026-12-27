@@ -55,6 +55,10 @@ const DRAG_TICK: Duration = Duration::from_millis(8);
 /// Frame delay so the first paint completes before `show_at`.
 const PAINT_WAIT: Duration = Duration::from_millis(16);
 
+/// How often the zero-COM WNF watchdog checks if Windows Focus Assist drifted back to Unrestricted
+/// (e.g. after exiting a fullscreen game or video recorder) while JDK-Files owns the banners.
+const MUTE_GUARD_TICK: Duration = Duration::from_secs(3);
+
 struct PoolSlot {
     handle: WindowHandle<BannerView>,
     hwnd: isize,
@@ -73,12 +77,18 @@ struct ActiveBanner {
 struct BannerHost {
     on: bool,
     mute_windows: bool,
-    /// Confirmed WinRT `UserNotificationListener` access (`true` only after `BannerEvent::Access(true)`).
-    access_ok: bool,
-    /// Whether we currently have Windows native banners muted (`PriorityOnly`).
+    /// User-toggled "Do not disturb" for JDK-Files' own banners (hides our banners & sounds while
+    /// keeping Windows' native banners silenced so disabling DND never causes duplicate banners).
+    user_dnd: bool,
+    /// WinRT `UserNotificationListener` access state: `None` = starting up (do not unmute Windows),
+    /// `Some(true)` = granted, `Some(false)` = denied/unavailable.
+    access_state: Option<bool>,
+    /// Whether we currently have Windows native banners strictly muted (`AlarmsOnly`).
     currently_muted: bool,
-    /// Previous Windows native banner state captured before we muted it (restored on disable/shutdown).
-    prev_windows_banners: Option<bool>,
+    /// Exact Windows Quiet Hours profile captured before we muted it (restored on disable/shutdown).
+    prev_windows_profile: Option<String>,
+    /// Periodic WNF watchdog task keeping Windows from silently reverting to `Unrestricted`.
+    _mute_guard: Option<Task<()>>,
     watch: Option<BannerWatch>,
     /// Reusable pool of up to `MAX_VISIBLE_BANNERS` hidden popup windows allocated lazily on demand.
     pool: Vec<PoolSlot>,
@@ -104,9 +114,11 @@ pub fn start(cx: &mut App) {
         cx.set_global(BannerHost {
             on: false,
             mute_windows: false,
-            access_ok: false,
+            user_dnd: false,
+            access_state: None,
             currently_muted: false,
-            prev_windows_banners: None,
+            prev_windows_profile: None,
+            _mute_guard: None,
             watch: None,
             pool: Vec::new(),
             visible: Vec::new(),
@@ -138,9 +150,9 @@ pub fn on_settings(cx: &mut App) {
         .try_global::<crate::settings::Settings>()
         .map_or((true, true), |s| (s.dock_own_notifications && s.dock_notif_banners, s.dock_notif_mute_windows));
 
-    let (was_on, access_ok) = {
+    let (was_on, access_state) = {
         let h = cx.global::<BannerHost>();
-        (h.on, h.access_ok)
+        (h.on, h.access_state)
     };
 
     if want_on != was_on {
@@ -151,14 +163,15 @@ pub fn on_settings(cx: &mut App) {
             });
             let h = cx.global_mut::<BannerHost>();
             h.on = true;
-            h.access_ok = false;
+            h.access_state = None;
             h.watch = Some(watch);
             log::info!("notifications (banner): multi-banner perimeter system started");
         } else {
             {
                 let h = cx.global_mut::<BannerHost>();
                 h.on = false;
-                h.access_ok = false;
+                h.access_state = None;
+                h.user_dnd = false;
                 h.watch = None;
                 h.queue.clear();
             }
@@ -168,8 +181,42 @@ pub fn on_settings(cx: &mut App) {
     }
 
     cx.global_mut::<BannerHost>().mute_windows = want_mute;
-    let should_mute = want_on && want_mute && access_ok;
+    // While starting up (`access_state.is_none()`), avoid spuriously re-enabling Windows banners
+    // before `BannerEvent::Access` arrives (which raced with muting and left Windows Unrestricted).
+    if want_on && want_mute && access_state.is_none() {
+        return;
+    }
+    let should_mute = want_on && want_mute && access_state == Some(true);
     sync_windows_mute(should_mute, cx);
+}
+
+/// Whether JDK-Files is currently managing and silencing Windows' native notification banners.
+pub fn is_muting_windows(cx: &App) -> bool {
+    cx.try_global::<BannerHost>().is_some_and(|h| h.on && h.mute_windows && h.currently_muted)
+}
+
+/// Whether JDK-Files' own floating banners are paused ("Do not disturb").
+pub fn is_user_dnd(cx: &App) -> bool {
+    cx.try_global::<BannerHost>().is_some_and(|h| h.user_dnd)
+}
+
+/// Toggles JDK-Files' own "Do not disturb" without re-enabling duplicate Windows native banners.
+pub fn toggle_user_dnd(cx: &mut App) -> bool {
+    if !cx.has_global::<BannerHost>() {
+        return false;
+    }
+    let now_dnd = {
+        let h = cx.global_mut::<BannerHost>();
+        h.user_dnd = !h.user_dnd;
+        if h.user_dnd {
+            h.queue.clear();
+        }
+        h.user_dnd
+    };
+    if now_dnd {
+        hide_all_windows(cx);
+    }
+    now_dnd
 }
 
 /// Displays a live local test banner immediately (clicking multiple times stacks additional banners
@@ -214,58 +261,87 @@ pub fn shutdown(cx: &mut App) {
         return;
     }
     let host = cx.remove_global::<BannerHost>();
-    if let Some(prev) = host.prev_windows_banners {
-        let _ = rf_win::toasts::mute::set_banners_enabled(prev);
+    if let Some(prev) = host.prev_windows_profile {
+        let _ = rf_win::toasts::mute::set_profile_name(&prev);
     }
     for slot in host.pool {
         let _ = slot.handle.update(cx, |_, window, _| window.remove_window());
     }
 }
 
-fn sync_windows_mute(mute_now: bool, cx: &mut App) {
-    let was_muted = cx.global::<BannerHost>().currently_muted;
-    if mute_now == was_muted && (mute_now || cx.global::<BannerHost>().prev_windows_banners.is_none()) {
-        if !mute_now {
-            cx.background_executor()
-                .spawn(async {
-                    if !rf_win::toasts::mute::banners_enabled() {
-                        let _ = rf_win::toasts::mute::set_banners_enabled(true);
-                    }
-                })
-                .detach();
-        }
+fn ensure_mute_guard(cx: &mut App) {
+    if !cx.has_global::<BannerHost>() || cx.global::<BannerHost>()._mute_guard.is_some() {
         return;
     }
-    cx.global_mut::<BannerHost>().currently_muted = mute_now;
+    let task = cx.spawn(async move |cx| {
+        let mut ticks: u32 = 0;
+        loop {
+            cx.background_executor().timer(MUTE_GUARD_TICK).await;
+            ticks = ticks.wrapping_add(1);
+            let active = cx
+                .update(|cx| cx.try_global::<BannerHost>().is_some_and(|h| h.on && h.mute_windows && h.currently_muted));
+            if !active {
+                break;
+            }
+            // Fast (~2 µs) WNF check every 3 s for drift to Unrestricted (0), plus a periodic COM
+            // check every ~30 s so PriorityOnly never lingers and lets Rank=1 apps through.
+            let drifted_unrestricted = rf_win::toasts::mute::wnf_is_unrestricted() == Some(true);
+            if drifted_unrestricted || ticks % 10 == 0 {
+                cx.background_executor()
+                    .spawn(async {
+                        if !rf_win::toasts::mute::is_strictly_muted() {
+                            let ok = rf_win::toasts::mute::set_banners_enabled(false);
+                            log::info!("notifications (banner): re-applied AlarmsOnly after Windows Focus Assist drift (ok={ok})");
+                        }
+                    })
+                    .await;
+            }
+        }
+    });
+    cx.global_mut::<BannerHost>()._mute_guard = Some(task);
+}
+
+fn sync_windows_mute(mute_now: bool, cx: &mut App) {
+    let was_muted = cx.global::<BannerHost>().currently_muted;
     if mute_now {
+        cx.global_mut::<BannerHost>().currently_muted = true;
+        ensure_mute_guard(cx);
+        if was_muted && rf_win::toasts::mute::wnf_is_unrestricted() == Some(false) {
+            return;
+        }
         cx.spawn(async move |cx| {
             let prev = cx
                 .background_executor()
                 .spawn(async {
-                    let was_enabled = rf_win::toasts::mute::banners_enabled();
-                    if was_enabled {
+                    let current = rf_win::toasts::mute::current_profile();
+                    if !rf_win::toasts::mute::is_strictly_muted() {
                         let _ = rf_win::toasts::mute::set_banners_enabled(false);
                     }
-                    was_enabled
+                    current
                 })
                 .await;
-            cx.update(|cx| {
+            let _ = cx.update(|cx| {
                 if cx.has_global::<BannerHost>() {
                     let h = cx.global_mut::<BannerHost>();
-                    if h.prev_windows_banners.is_none() {
-                        h.prev_windows_banners = Some(prev);
+                    if h.prev_windows_profile.is_none() {
+                        h.prev_windows_profile = Some(prev.unwrap_or_else(|| "Microsoft.QuietHoursProfile.Unrestricted".into()));
                     }
                 }
             });
         })
         .detach();
     } else {
-        let restore = cx.global_mut::<BannerHost>().prev_windows_banners.take().unwrap_or(true);
-        cx.background_executor()
-            .spawn(async move {
-                let _ = rf_win::toasts::mute::set_banners_enabled(restore);
-            })
-            .detach();
+        cx.global_mut::<BannerHost>().currently_muted = false;
+        cx.global_mut::<BannerHost>()._mute_guard = None;
+        let restore = cx.global_mut::<BannerHost>().prev_windows_profile.take();
+        if was_muted || restore.is_some() {
+            let target = restore.unwrap_or_else(|| "Microsoft.QuietHoursProfile.Unrestricted".into());
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = rf_win::toasts::mute::set_profile_name(&target);
+                })
+                .detach();
+        }
     }
 }
 
@@ -284,14 +360,18 @@ fn on_event(ev: BannerEvent, cx: &mut App) {
 fn handle_access_event(ok: bool, cx: &mut App) {
     let should_mute = {
         let h = cx.global_mut::<BannerHost>();
-        h.access_ok = ok;
+        h.access_state = Some(ok);
         h.on && h.mute_windows && ok
     };
     sync_windows_mute(should_mute, cx);
 }
 
 fn handle_arrived_event(incoming: IncomingBanner, cx: &mut App) {
-    if host::any_fullscreen(cx) {
+    // Re-enforce AlarmsOnly immediately if Windows drifted back to Unrestricted before this toast.
+    if is_muting_windows(cx) && rf_win::toasts::mute::wnf_is_unrestricted() == Some(true) {
+        sync_windows_mute(true, cx);
+    }
+    if host::any_fullscreen(cx) || is_user_dnd(cx) {
         return;
     }
     if cx.global::<BannerHost>().currently_muted {

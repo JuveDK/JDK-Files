@@ -191,17 +191,21 @@ impl NotifView {
         self.cursor = None;
         self.mute_busy = false;
         self.mute_gen = self.mute_gen.wrapping_add(1);
-        let mute_gen = self.mute_gen;
-        cx.spawn(async move |this, cx| {
-            let muted = cx.background_executor().spawn(async { !rf_win::toasts::mute::banners_enabled() }).await;
-            let _ = this.update(cx, |me, cx| {
-                if me.shown && me.mute_gen == mute_gen && !me.mute_busy {
-                    me.muted = muted;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        if super::notif_banner::is_muting_windows(cx) {
+            self.muted = super::notif_banner::is_user_dnd(cx);
+        } else {
+            let mute_gen = self.mute_gen;
+            cx.spawn(async move |this, cx| {
+                let muted = cx.background_executor().spawn(async { !rf_win::toasts::mute::banners_enabled() }).await;
+                let _ = this.update(cx, |me, cx| {
+                    if me.shown && me.mute_gen == mute_gen && !me.mute_busy {
+                        me.muted = muted;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         let f = clock::system_formats();
         (self.date_pattern, self.am, self.pm) = (f.date, f.am, f.pm);
         self.reported = self.height(cx);
@@ -349,9 +353,15 @@ impl NotifView {
         }
     }
 
-    /// The mute button: Windows' own "Do not disturb" (banners and sounds off; the notifications still collect in the list).
+    /// The mute button: when JDK-Files' own banners silence Windows, toggles JDK-Files' Do not
+    /// disturb without re-enabling duplicate native Windows banners; otherwise controls Windows' DND.
     fn toggle_mute(&mut self, cx: &mut Context<Self>) {
         if !self.live_now() || self.mute_busy {
+            return;
+        }
+        if super::notif_banner::is_muting_windows(cx) {
+            self.muted = super::notif_banner::toggle_user_dnd(cx);
+            cx.notify();
             return;
         }
         self.mute_busy = true;
