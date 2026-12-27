@@ -11905,7 +11905,7 @@ impl Render for Workspace {
         } else if self.picker.is_none() {
             crate::preview::render_open_media_windows(&p, cx).map(|media_card| {
                 div()
-                    .w(px(236.))
+                    .w(px(268.))
                     .flex_shrink_0()
                     .h_full()
                     .border_l_1()

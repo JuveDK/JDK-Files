@@ -1429,26 +1429,33 @@ pub(crate) fn render_open_media_windows(p: &Palette, cx: &App) -> Option<AnyElem
     let header = h_flex()
         .w_full()
         .items_center()
-        .justify_between()
         .gap_2()
         .child(
             h_flex()
+                .flex_1()
+                .min_w_0()
                 .items_center()
                 .gap_1p5()
-                .min_w_0()
-                .child(Icon::new(L::AppWindow).size(px(13.)).text_color(p.accent))
+                .child(Icon::new(L::AppWindow).size(px(13.)).flex_shrink_0().text_color(p.accent))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text)
-                        .child(format!("Visores abiertos ({count})")),
+                        .child(format!("Visores ({count})")),
                 ),
         )
         .when(count > 1, |h| {
             h.child(
                 div()
                     .id("open-media-close-all")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .px_1p5()
                     .py(px(2.))
                     .rounded(theme::RADIUS_SM)
