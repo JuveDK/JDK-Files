@@ -123,6 +123,11 @@ fn enabled(cx: &App) -> bool {
     cx.try_global::<Settings>().is_none_or(|s| s.dock_hover_previews)
 }
 
+/// Whether a hover preview popup is currently open, and its screen rectangle (device px).
+pub fn open_rect(cx: &App) -> Option<Rect> {
+    cx.try_global::<PreviewHost>().filter(|h| h.shown).map(|h| h.rect)
+}
+
 /// The pointer is on the icon of a running app (`Some`), or on nothing a preview belongs to (`None`).
 pub fn icon_hover(info: Option<IconInfo>, cx: &mut App) {
     if !enabled(cx) {

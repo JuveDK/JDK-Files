@@ -605,6 +605,7 @@ fn open_panel(id: PanelId, cx: &mut App) {
     let want = panel(cx).map_or(MonId::HOME, |p| p.want_mon);
     host::force_active(want, cx);
     super::hover_preview::panel_opening(cx);
+    super::dock_tip::dismiss(cx);
     if host::is_fullscreen(cx) {
         // Over a full-screen program (a game) only the Start panel opens: it is asked for by the Windows key, and the dock comes back
         // up for it (`host::peek_over_fullscreen`). Every other panel is asked for from an island, and the islands are hidden.
@@ -1139,6 +1140,7 @@ pub fn shutdown(cx: &mut App) {
     super::island_menu::shutdown(cx);
     super::sys_menu::shutdown(cx);
     super::hover_preview::shutdown(cx);
+    super::dock_tip::shutdown(cx);
     super::tray_tip::shutdown(cx);
     super::tray_strip::shutdown(cx);
     if !cx.has_global::<PanelHost>() {
@@ -1180,6 +1182,7 @@ pub fn only_panels_left(cx: &App) -> bool {
     mine.extend(super::island_menu::window_ids(cx));
     mine.extend(super::sys_menu::window_ids(cx));
     mine.extend(super::hover_preview::window_ids(cx));
+    mine.extend(super::dock_tip::window_ids(cx));
     mine.extend(super::tray_tip::window_ids(cx));
     mine.extend(super::lang_hint::window_ids(cx));
     mine.extend(super::notif_banner::window_ids(cx));

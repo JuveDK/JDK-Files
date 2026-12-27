@@ -110,8 +110,8 @@ mod wasapi {
     use std::time::{Duration, Instant};
     use windows::Win32::Media::Audio::{
         AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient,
-        IAudioClock, IAudioRenderClient, IAudioSessionControl, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
-        WAVEFORMATEXTENSIBLE, eConsole, eRender,
+        IAudioClock, IAudioRenderClient, IAudioSessionControl, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+        WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
     };
     use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
     use windows::core::{GUID, PCWSTR};
@@ -381,9 +381,30 @@ mod wasapi {
                 return false;
             }
             let before = self.played_frames();
+            // Preserve the per-session volume & mute set by the user in the mixer before moving devices.
+            let saved_session_vol = {
+                // SAFETY: COM MTA is active; `GetService` on owned `IAudioClient` reads session level safely.
+                unsafe {
+                    self.client.GetService::<ISimpleAudioVolume>().ok().and_then(|v| {
+                        let vol = v.GetMasterVolume().ok()?;
+                        let muted = v.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                        Some((vol, muted))
+                    })
+                }
+            };
             let Ok(next) = open_client(Some(target), Some(&guid), self.display_name.as_deref()) else {
                 return false;
             };
+            if let Some((vol, muted)) = saved_session_vol {
+                // SAFETY: COM MTA is active; applies preserved mixer level/mute onto the new session.
+                unsafe {
+                    if let Ok(v) = next.client.GetService::<ISimpleAudioVolume>() {
+                        let _ = v.SetMasterVolume(vol, std::ptr::null());
+                        let _ = v.SetMute(muted, std::ptr::null());
+                    }
+                }
+            }
+            let prev_rate = self.rate.max(1);
             // SAFETY: COM MTA is active on this thread; `Stop` on an owned `IAudioClient` is safe.
             unsafe {
                 let _ = self.client.Stop();
@@ -395,7 +416,11 @@ mod wasapi {
             self.buffer_frames = next.buffer_frames;
             self.rate = next.rate;
             self.channels = next.channels;
-            self.played_offset = before;
+            self.played_offset = if prev_rate == self.rate {
+                before
+            } else {
+                (u128::from(before) * u128::from(self.rate) / u128::from(prev_rate)) as u64
+            };
             self.started = false;
             if !self.paused {
                 // SAFETY: COM MTA is active; `next.client` is initialized and ready to start.

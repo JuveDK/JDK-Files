@@ -799,9 +799,11 @@ impl Render for LeftIsland {
                 // only the weather fades into the room the field takes)
                 let mut row = h_flex().when(!vertical, |d| d.ml(px(PIN_START_GAP * k))).when(vertical, |d| d.flex_col().mt(px(PIN_START_GAP * k))).gap(px(PIN_GAP * k)).items_center();
                 for (i, (app, picture)) in pins.into_iter().enumerate() {
-                    let glass = self.glass.clone();
+                    let glass = Rc::clone(&self.glass);
+                    let tip_glass = Rc::clone(&self.glass);
                     let (for_click, for_menu, menu_pic) = (app.clone(), app.clone(), picture.clone());
                     let (for_carry, carry_pic) = (app.clone(), picture.clone());
+                    let (tip_key, tip_name) = (app.key.to_owned(), app.name.to_owned());
                     let mon = self.mon;
                     let (running, in_front) = (app.running(), app.active);
                     let (dw, dh) = super::look::running_dot_size(in_front);
@@ -833,8 +835,43 @@ impl Render for LeftIsland {
                                         .bg(dot),
                                 )
                             })
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |me, _: &MouseDownEvent, _, cx| me.launcher_pressed(for_carry.clone(), carry_pic.clone(), cx)))
-                            .on_click(cx.listener(move |me, _, _, _| {
+                            .on_hover(move |on: &bool, _, cx| {
+                                if !*on {
+                                    super::dock_tip::dismiss(cx);
+                                    return;
+                                }
+                                if super::panel::is_open(cx) || !super::host::claim_active(mon, cx) {
+                                    return;
+                                }
+                                let (Some((cx_px, cy_px)), Some(g)) = (
+                                    rf_win::dock::panel::cursor(),
+                                    super::host::visible_glass_rect_on(mon, Kind::Left, cx),
+                                ) else {
+                                    return;
+                                };
+                                let half = (PIN * k * 0.65).round() as i32;
+                                let (anchor_x, icon_rect) = if super::host::vertical(cx) {
+                                    (cy_px as f32, rf_win::dock::layout::Rect::new(g.left, cy_px - half, g.right, cy_px + half))
+                                } else {
+                                    (cx_px as f32, rf_win::dock::layout::Rect::new(cx_px - half, g.top, cx_px + half, g.bottom))
+                                };
+                                super::dock_tip::hover(
+                                    Some(super::dock_tip::Anchor {
+                                        key: tip_key.to_owned(),
+                                        text: tip_name.to_owned(),
+                                        anchor_x,
+                                        icon_rect,
+                                        glass: tip_glass.clone(),
+                                    }),
+                                    cx,
+                                );
+                            })
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |me, _: &MouseDownEvent, _, cx| {
+                                super::dock_tip::dismiss(cx);
+                                me.launcher_pressed(for_carry.clone(), carry_pic.clone(), cx);
+                            }))
+                            .on_click(cx.listener(move |me, _, _, cx| {
+                                super::dock_tip::dismiss(cx);
                                 // (the release that ended a drag is not a click on the launcher)
                                 if std::mem::take(&mut me.swallow_click) {
                                     return;
@@ -842,6 +879,7 @@ impl Render for LeftIsland {
                                 super::actions::click_app_reporting(&for_click, rf_win::dock::foreground_root(), |_| {})
                             }))
                             .on_mouse_up(MouseButton::Right, move |ev: &MouseUpEvent, window, cx| {
+                                super::dock_tip::dismiss(cx);
                                 if ev.modifiers.shift {
                                     return;
                                 }

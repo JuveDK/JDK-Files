@@ -309,6 +309,7 @@ pub struct CcView {
     /// keyed by `(device_id, app_key)` while dragging.
     mixer: Vec<MixerDevice>,
     mixer_drag: Option<((String, Option<String>), f32)>,
+    mixer_route_until: Option<Instant>,
     _mixer_poll: Option<Task<()>>,
     /// The programs' icons in the mixer (the dock's own loading, `icons.rs`), kept while the panel lives.
     icons: RefCell<IconCache>,
@@ -405,6 +406,7 @@ impl CcView {
             mic_mute_ask: None,
             mixer: Vec::new(),
             mixer_drag: None,
+            mixer_route_until: None,
             _mixer_poll: None,
             icons: RefCell::new(IconCache::default()),
             reported: (cc_model::WIDTH, 0.0),
@@ -795,24 +797,54 @@ impl CcView {
         }));
     }
 
-    /// Routes an app or an individual JDK-Files media playback to `target_device` and refreshes
-    /// the mixer shortly after so the row moves cleanly to the destination column.
-    fn route_mixer_app(&mut self, pids: Vec<u32>, route_guid: Option<String>, target_device: String, cx: &mut Context<Self>) {
-        if !self.shown || self.closing {
+    /// Routes an app or an individual JDK-Files media playback to `target_device`: moves it
+    /// optimistically to the destination column right away, applies Windows AudioPolicyConfig /
+    /// rf-player hot-switch off the UI thread, and reconciles with Windows after the switch settles.
+    #[allow(clippy::too_many_arguments)]
+    fn route_mixer_app(
+        &mut self,
+        from_device: String,
+        app_key: String,
+        pids: Vec<u32>,
+        exe: Option<std::path::PathBuf>,
+        route_guid: Option<String>,
+        target_device: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.shown || self.closing || from_device == target_device {
             return;
         }
+        // Optimistic move in UI so the user sees instant response with zero snap-back.
+        if let Some(src_idx) = self.mixer.iter().position(|d| d.id == from_device)
+            && let Some(app_idx) = self.mixer[src_idx].apps.iter().position(|a| a.key == app_key)
+        {
+            let moved = self.mixer[src_idx].apps.remove(app_idx);
+            if let Some(dst) = self.mixer.iter_mut().find(|d| d.id == target_device) {
+                dst.apps.retain(|a| a.key != moved.key);
+                dst.apps.push(moved);
+                dst.apps.sort_by_key(|a| (!a.system, a.name.to_lowercase(), a.key.clone()));
+            }
+        }
+        self.mixer_drag = None;
+        self.mixer_route_until = Some(Instant::now() + Duration::from_millis(550));
+        self.refit(cx);
+        cx.notify();
+
         cx.spawn(async move |this, cx| {
             let _ = cx
                 .background_executor()
-                .spawn(async move { appvolume::route_mixer_app(&pids, route_guid.as_deref(), &target_device) })
+                .spawn(async move {
+                    appvolume::route_mixer_app(&pids, exe.as_deref(), route_guid.as_deref(), &target_device)
+                })
                 .await;
-            cx.background_executor().timer(Duration::from_millis(180)).await;
+            cx.background_executor().timer(Duration::from_millis(600)).await;
             let _ = this.update(cx, |me, cx| {
+                me.mixer_route_until = None;
                 if me.shown && me.is_open(Detail::Mixer) {
                     me.read_mixer(cx);
                 }
             });
-            cx.background_executor().timer(Duration::from_millis(450)).await;
+            cx.background_executor().timer(Duration::from_millis(700)).await;
             let _ = this.update(cx, |me, cx| {
                 if me.shown && me.is_open(Detail::Mixer) {
                     me.read_mixer(cx);
@@ -1151,8 +1183,9 @@ impl CcView {
                 self.mic = Some(m);
             }
             Ev::Mixer(mixer) => {
-                // (a level being dragged is not taken back by an older reading)
-                if !self.drag.is_some_and(|d| d >= SL_APP) {
+                // (a level being dragged or an in-flight route switch is not overwritten by an older reading)
+                let routing = self.mixer_route_until.is_some_and(|t| Instant::now() < t);
+                if !routing && !self.drag.is_some_and(|d| d >= SL_APP) {
                     self.mixer_drag = None;
                     self.mixer = mixer;
                 }
@@ -2244,16 +2277,21 @@ impl CcView {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_route_pill(
         &self,
         id_index: usize,
+        from_device: &str,
         app: &MixerApp,
         target_id: &str,
         target_label: &str,
         accent: Hsla,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let from_dev = from_device.to_owned();
+        let app_key = app.key.to_owned();
         let pids = app.pids.to_vec();
+        let exe = app.exe.as_deref().map(std::path::Path::to_path_buf);
         let guid = app.route_guid.as_deref().map(str::to_owned);
         let tid = target_id.to_owned();
         let pill_text = format!("⇄ {target_label}");
@@ -2271,7 +2309,15 @@ impl CcView {
             .text_color(accent)
             .child(pill_text)
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.route_mixer_app(pids.to_vec(), guid.as_deref().map(str::to_owned), tid.to_owned(), cx);
+                this.route_mixer_app(
+                    from_dev.to_owned(),
+                    app_key.to_owned(),
+                    pids.to_vec(),
+                    exe.as_deref().map(std::path::Path::to_path_buf),
+                    guid.as_deref().map(str::to_owned),
+                    tid.to_owned(),
+                    cx,
+                );
             }))
             .into_any_element()
     }
@@ -2318,7 +2364,7 @@ impl CcView {
         let mut route_btns: Vec<AnyElement> = Vec::new();
         if !app.system && (!app.pids.is_empty() || app.route_guid.is_some()) {
             for (t_idx, (target_id, target_label)) in other_targets.iter().enumerate() {
-                route_btns.push(self.render_route_pill(slot * 8 + t_idx, app, target_id, target_label, look.accent, cx));
+                route_btns.push(self.render_route_pill(slot * 8 + t_idx, &dev.id, app, target_id, target_label, look.accent, cx));
             }
         }
 

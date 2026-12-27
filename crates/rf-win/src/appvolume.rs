@@ -23,8 +23,9 @@ use std::sync::Mutex;
 use windows::Win32::Foundation::{CloseHandle, FILETIME, S_OK};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    AudioSessionStateExpired, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioSessionControl2, IAudioSessionManager2,
-    IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eConsole, eMultimedia, eRender,
+    AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioSessionControl2,
+    IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eCommunications,
+    eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
@@ -181,6 +182,7 @@ fn pids_of(windows: &[isize]) -> Vec<u32> {
 struct Session {
     pid: u32,
     system: bool,
+    active: bool,
     volume: ISimpleAudioVolume,
     display_name: String,
     grouping: GUID,
@@ -244,9 +246,11 @@ fn device_sessions(dev: &IMMDevice, system: bool) -> Vec<Session> {
         let Ok(list) = manager.GetSessionEnumerator() else { return out };
         for i in 0..list.GetCount().unwrap_or(0) {
             let Ok(control) = list.GetSession(i) else { continue };
-            if control.GetState().is_ok_and(|s| s == AudioSessionStateExpired) {
+            let state = control.GetState().ok();
+            if state == Some(AudioSessionStateExpired) {
                 continue;
             }
+            let active = state == Some(AudioSessionStateActive);
             let Ok(two) = control.cast::<IAudioSessionControl2>() else { continue };
             let is_system = two.IsSystemSoundsSession() == S_OK;
             if is_system && !system {
@@ -256,7 +260,7 @@ fn device_sessions(dev: &IMMDevice, system: bool) -> Vec<Session> {
             let Ok(volume) = control.cast::<ISimpleAudioVolume>() else { continue };
             let display_name = control.GetDisplayName().map(take_pwstr).unwrap_or_default();
             let grouping = control.GetGroupingParam().unwrap_or_default();
-            out.push(Session { pid, system: is_system, volume, display_name, grouping });
+            out.push(Session { pid, system: is_system, active, volume, display_name, grouping });
         }
     }
     out
@@ -364,6 +368,8 @@ pub struct MixerApp {
     pub pids: Vec<u32>,
     /// Present for independent JDK-Files media sessions (`rf-player`): hex GUID for hot device switching.
     pub route_guid: Option<String>,
+    /// True when at least one underlying WASAPI session is actively streaming (`AudioSessionStateActive`).
+    pub active: bool,
     pub level: Level,
 }
 
@@ -405,6 +411,7 @@ pub fn mixer_rows(sessions: Vec<(String, MixerApp)>) -> Vec<(String, MixerApp)> 
                 if have.package.is_none() {
                     have.package = app.package;
                 }
+                have.active |= app.active;
                 let mut seen: std::collections::HashSet<u32> = have.pids.iter().copied().collect();
                 for pid in app.pids {
                     if seen.insert(pid) {
@@ -459,6 +466,60 @@ pub fn mixer_devices_all(mut devices: Vec<MixerDevice>, rows: Vec<(String, Mixer
     devices
 }
 
+/// Removes stale `AudioSessionStateInactive` ghost rows that Windows leaves behind on the old
+/// peripheral after an app moves to another output, and keeps paused apps aligned with their
+/// persisted `AudioPolicyConfig` target device so each app appears once in its true peripheral.
+pub fn dedupe_across_devices(
+    rows: Vec<(String, MixerApp)>,
+    persisted_for: &HashMap<String, String>,
+    valid_devices: &std::collections::HashSet<String>,
+) -> Vec<(String, MixerApp)> {
+    let mut active_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (_, app) in &rows {
+        if !app.system && app.active {
+            active_keys.insert(app.key.to_owned());
+        }
+    }
+    let mut kept_inactive: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for (mut device, app) in rows {
+        if app.system {
+            out.push((device, app));
+            continue;
+        }
+        if active_keys.contains(&app.key) {
+            if app.active {
+                out.push((device, app));
+            }
+            continue;
+        }
+        // App is currently paused/inactive: collapse any cross-device ghosts into one entry,
+        // preferring its persisted AudioPolicyConfig destination if that peripheral is active.
+        if !kept_inactive.insert(app.key.to_owned()) {
+            continue;
+        }
+        if let Some(target) = persisted_for.get(&app.key)
+            && valid_devices.contains(target)
+        {
+            device = target.to_owned();
+        }
+        out.push((device, app));
+    }
+    out
+}
+
+/// Extracts the bare MMDevice id (`{0.0.0.00000000}.{...}`) from a WinRT AudioPolicyConfig id.
+pub fn extract_device_id(policy_id: &str) -> Option<String> {
+    let trimmed = policy_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix(r"\\?\SWD#MMDEVAPI#") {
+        let bare = rest.split('#').next()?.trim();
+        return (!bare.is_empty()).then(|| bare.to_owned());
+    }
+    Some(trimmed.to_owned())
+}
 /// A session's stable key in the mixer: its program's stem, `"session:<guid>"` for independent
 /// JDK-Files media playbacks, or empty for the system's own sounds.
 fn session_key(s: &Session) -> String {
@@ -497,7 +558,40 @@ fn build_session_row(device_id: &str, s: &Session) -> Option<(String, MixerApp)>
         (stem.to_owned(), stem, None)
     };
     let pids = if s.system || s.pid == 0 { Vec::new() } else { vec![s.pid] };
-    Some((device_id.to_owned(), MixerApp { key, name: display, exe, package, system: s.system, pids, route_guid, level }))
+    Some((
+        device_id.to_owned(),
+        MixerApp { key, name: display, exe, package, system: s.system, pids, route_guid, active: s.active, level },
+    ))
+}
+
+fn read_persisted_map(rows: &[(String, MixerApp)], devices: &[MixerDevice]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some(policy) = PolicyFactory::open() else { return out };
+    for (_, app) in rows {
+        if app.system || app.route_guid.is_some() || out.contains_key(&app.key) {
+            continue;
+        }
+        for &pid in &app.pids {
+            let Some(raw) = policy.get_persisted(pid) else { continue };
+            let Some(bare) = extract_device_id(&raw) else { continue };
+            if let Some(matched) = devices.iter().find(|d| d.id.eq_ignore_ascii_case(&bare)) {
+                out.insert(app.key.to_owned(), matched.id.to_owned());
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Every active output peripheral (including idle ones) with all programs and independent
+/// JDK-Files media playbacks currently routed to each peripheral (deduplicated against stale
+/// inactive ghosts left behind after moving an app across peripherals).
+pub fn mixer_all_outputs() -> Vec<MixerDevice> {
+    let (devices, rows) = read_mixer_raw();
+    let valid: std::collections::HashSet<String> = devices.iter().map(|d| d.id.to_owned()).collect();
+    let persisted = read_persisted_map(&rows, &devices);
+    let clean = dedupe_across_devices(rows, &persisted, &valid);
+    mixer_devices_all(devices, clean)
 }
 
 fn read_mixer_raw() -> (Vec<MixerDevice>, Vec<(String, MixerApp)>) {
@@ -525,13 +619,6 @@ fn read_mixer_raw() -> (Vec<MixerDevice>, Vec<(String, MixerApp)>) {
 pub fn mixer() -> Vec<MixerDevice> {
     let (devices, rows) = read_mixer_raw();
     mixer_devices(devices, rows)
-}
-
-/// Every active output peripheral (including idle ones) with all programs and independent
-/// JDK-Files media playbacks currently routed to each peripheral.
-pub fn mixer_all_outputs() -> Vec<MixerDevice> {
-    let (devices, rows) = read_mixer_raw();
-    mixer_devices_all(devices, rows)
 }
 
 /// What a level or mute change in the mixer is asked for.
@@ -664,7 +751,6 @@ const IID_AUDIO_POLICY_21H2: GUID = GUID::from_u128(0xab3d4648_e242_459f_b02f_54
 const IID_AUDIO_POLICY_DOWNLEVEL: GUID = GUID::from_u128(0x2a59116d_6c4f_45e0_a74f_707e3fef9258);
 
 type SetPersistedFn = unsafe extern "system" fn(*mut std::ffi::c_void, u32, EDataFlow, ERole, *mut std::ffi::c_void) -> HRESULT;
-#[cfg(test)]
 type GetPersistedFn = unsafe extern "system" fn(*mut std::ffi::c_void, u32, EDataFlow, ERole, *mut *mut std::ffi::c_void) -> HRESULT;
 type ReleaseFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
 
@@ -702,25 +788,25 @@ impl PolicyFactory {
         None
     }
 
-    /// Calls vtable slot 25 (`SetPersistedDefaultAudioEndpoint`) for both `eConsole` and `eMultimedia`.
+    /// Calls vtable slot 25 (`SetPersistedDefaultAudioEndpoint`) for `eConsole`, `eMultimedia`, and `eCommunications`.
     fn set_persisted(&self, pid: u32, endpoint_device_id: &str) -> bool {
         const _: () = assert!(std::mem::size_of::<HSTRING>() == std::mem::size_of::<*mut std::ffi::c_void>());
         let formatted = policy_endpoint_id(endpoint_device_id);
         let hstr = HSTRING::from(formatted);
         // SAFETY: `HSTRING` is a `#[repr(transparent)]` WinRT `HSTRING` handle (`*mut c_void`, null for empty).
-        // `hstr` stays alive across both calls; slot 25 is `SetPersistedDefaultAudioEndpoint`.
+        // `hstr` stays alive across all three role calls; slot 25 is `SetPersistedDefaultAudioEndpoint`.
         unsafe {
             let raw_hstr: *mut std::ffi::c_void = std::mem::transmute_copy(&hstr);
             let vtbl = *(self.raw as *const *const *const std::ffi::c_void);
             let func: SetPersistedFn = std::mem::transmute(*vtbl.add(25));
             let hr1 = func(self.raw, pid, eRender, eConsole, raw_hstr);
             let hr2 = func(self.raw, pid, eRender, eMultimedia, raw_hstr);
+            let hr3 = func(self.raw, pid, eRender, eCommunications, raw_hstr);
             drop(hstr);
-            hr1.is_ok() || hr2.is_ok()
+            hr1.is_ok() || hr2.is_ok() || hr3.is_ok()
         }
     }
 
-    #[cfg(test)]
     fn get_persisted(&self, pid: u32) -> Option<String> {
         let mut out: *mut std::ffi::c_void = std::ptr::null_mut();
         // SAFETY: slot 26 is `GetPersistedDefaultAudioEndpoint`; `HSTRING` owns the returned handle.
@@ -753,9 +839,28 @@ impl Drop for PolicyFactory {
     }
 }
 
+/// Collects every running PID whose executable path matches `exe` (case-insensitive) so
+/// multi-process apps (Opera, Chrome, Edge, Discord, Spotify, Electron) route every browser,
+/// renderer, and audio-utility subprocess together.
+fn sibling_pids_for_exe(exe: &std::path::Path) -> Vec<u32> {
+    let target = exe.to_string_lossy().to_ascii_lowercase();
+    let mut out = Vec::new();
+    for pid in parents().into_keys() {
+        if pid <= 4 {
+            continue;
+        }
+        if let Some(p) = crate::tasklist::process_exe_path(pid)
+            && p.to_string_lossy().eq_ignore_ascii_case(&target)
+        {
+            out.push(pid);
+        }
+    }
+    out
+}
+
 /// Routes a mixer row (either an independent JDK-Files media playback or an external Windows app)
 /// to `target_device_id` (`IMMDevice::GetId()` string). Runs safely off the UI thread.
-pub fn route_mixer_app(pids: &[u32], route_guid: Option<&str>, target_device_id: &str) -> bool {
+pub fn route_mixer_app(pids: &[u32], exe: Option<&std::path::Path>, route_guid: Option<&str>, target_device_id: &str) -> bool {
     if let Some(hex) = route_guid.filter(|s| !s.is_empty()) {
         let dir = std::env::temp_dir().join("jdkfiles-audio-routes");
         if std::fs::create_dir_all(&dir).is_err() {
@@ -763,7 +868,15 @@ pub fn route_mixer_app(pids: &[u32], route_guid: Option<&str>, target_device_id:
         }
         return std::fs::write(dir.join(format!("{hex}.route")), target_device_id).is_ok();
     }
-    if pids.is_empty() {
+    let mut all_pids: std::collections::HashSet<u32> = pids.iter().copied().filter(|&p| p > 4).collect();
+    if let Some(exe_path) = exe {
+        all_pids.extend(sibling_pids_for_exe(exe_path));
+    } else if let Some(&first) = pids.first()
+        && let Some(exe_path) = crate::tasklist::process_exe_path(first)
+    {
+        all_pids.extend(sibling_pids_for_exe(&exe_path));
+    }
+    if all_pids.is_empty() {
         return false;
     }
     let Some(policy) = PolicyFactory::open() else {
@@ -771,8 +884,8 @@ pub fn route_mixer_app(pids: &[u32], route_guid: Option<&str>, target_device_id:
         return false;
     };
     let mut ok = false;
-    for &pid in pids {
-        if pid != 0 && policy.set_persisted(pid, target_device_id) {
+    for pid in all_pids {
+        if policy.set_persisted(pid, target_device_id) {
             ok = true;
         }
     }
@@ -814,6 +927,7 @@ mod tests {
                 system: false,
                 pids: Vec::new(),
                 route_guid: None,
+                active: true,
                 level: Level { volume: percent as f32 / 100.0, muted },
             },
         )
@@ -831,6 +945,7 @@ mod tests {
                 system: false,
                 pids: vec![100],
                 route_guid: Some("aaaa".into()),
+                active: true,
                 level: Level { volume: 0.7, muted: false },
             },
         );
@@ -844,6 +959,7 @@ mod tests {
                 system: false,
                 pids: vec![100],
                 route_guid: Some("bbbb".into()),
+                active: true,
                 level: Level { volume: 0.3, muted: false },
             },
         );
@@ -851,6 +967,24 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].1.name, "clip2.mp4");
         assert_eq!(rows[1].1.name, "song1.mp3");
+    }
+
+    #[test]
+    fn dedupe_drops_inactive_ghost_on_old_device_and_remaps_paused_persisted_app() {
+        let mut old_ghost = on("speakers", "opera", 80, false);
+        old_ghost.1.active = false;
+        let new_active = on("headphones", "opera", 80, false);
+        let mut paused = on("speakers", "spotify", 60, false);
+        paused.1.active = false;
+        let valid: std::collections::HashSet<String> = ["speakers".into(), "headphones".into()].into_iter().collect();
+        let persisted: HashMap<String, String> = [("spotify".into(), "headphones".into())].into_iter().collect();
+        let clean = dedupe_across_devices(vec![old_ghost, new_active, paused], &persisted, &valid);
+        assert_eq!(clean.len(), 2);
+        assert!(clean.iter().all(|(d, _)| d == "headphones"));
+        assert_eq!(
+            extract_device_id(r"\\?\SWD#MMDEVAPI#{0.0.0.00000000}.{71FE}#{e6327cad-dcec-4949-ae8a-991e976a79d2}"),
+            Some("{0.0.0.00000000}.{71FE}".into())
+        );
     }
 
     #[test]

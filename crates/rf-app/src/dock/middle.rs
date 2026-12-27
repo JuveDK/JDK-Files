@@ -43,7 +43,7 @@ use rf_win::tasklist::Task;
 use super::backdrop::IslandGlass;
 use super::host::{self, Kind, MonId};
 use super::reorder::{self, Landing};
-use super::{app_menu, feedback, hover_preview};
+use super::{app_menu, dock_tip, feedback, hover_preview};
 use super::icon_levels::{self, LevelStore};
 use super::icons::{self, IconCache};
 use super::look;
@@ -693,6 +693,7 @@ impl MiddleIsland {
             return;
         }
         self.frozen = None;
+        dock_tip::dismiss(cx);
         if self.presence.is_in() {
             let now = self.now_ms();
             self.presence.set_duration(plan::hover_duration(crate::settings::animations()));
@@ -961,7 +962,28 @@ impl MiddleIsland {
         .detach();
     }
 
-    /// The pointer came onto item `ix` (`on`) or left it: a running app's icon is what a preview belongs to.
+    fn item_tip_anchor(&self, ix: usize, anchor_x: f32, cx: &App) -> Option<dock_tip::Anchor> {
+        let (key, text) = match self.items.get(ix)? {
+            DockItem::App(a) => (a.key.clone(), a.name.clone()),
+            DockItem::Place(Place::RecycleBin) => ("place:bin".into(), crate::t!("Geri Dönüşüm Kutusu").to_string()),
+            DockItem::Place(Place::Downloads) => ("place:downloads".into(), crate::t!("İndirilenler").to_string()),
+            DockItem::Place(Place::TaskManager) => ("place:taskmgr".into(), crate::t!("Görev Yöneticisi").to_string()),
+            DockItem::Separator => return None,
+        };
+        let glass = host::visible_glass_rect_on(self.mon, Kind::Middle, cx)?;
+        let half = ((self.rest_items.get(ix).map_or(40.0, |&(_, w)| w) * host::env_on(self.mon, cx).unit()) * 0.6).round() as i32;
+        let icon_rect = if host::vertical(cx) {
+            let cy = anchor_x.round() as i32;
+            rf_win::dock::layout::Rect::new(glass.left, cy - half, glass.right, cy + half)
+        } else {
+            let cx_px = anchor_x.round() as i32;
+            rf_win::dock::layout::Rect::new(cx_px - half, glass.top, cx_px + half, glass.bottom)
+        };
+        Some(dock_tip::Anchor { key, text, anchor_x, icon_rect, glass: self.glass.clone() })
+    }
+
+    /// The pointer came onto item `ix` (`on`) or left it: a running app's icon is what a preview belongs to,
+    /// and any taskbar icon shows its app name tooltip after resting > 1 second.
     fn item_hover(&mut self, ix: usize, on: bool, cx: &mut Context<Self>) {
         // (no preview opens over an icon in the hand)
         if self.drag.is_some() {
@@ -973,22 +995,27 @@ impl MiddleIsland {
         }
         if on {
             self.hover_ix = Some(ix);
-            let info = match (self.items.get(ix), self.icon_anchor_x(ix, cx)) {
-                (Some(DockItem::App(a)), Some(anchor_x)) if a.running() => {
-                    Some(hover_preview::IconInfo { app: a.clone(), icon: self.icon_for(ix, 48.0, cx), icon_small: self.icon_for(ix, 16.0, cx), anchor_x, glass: self.glass.clone() })
+            let anchor_x = self.icon_anchor_x(ix, cx);
+            let info = match (self.items.get(ix), anchor_x) {
+                (Some(DockItem::App(a)), Some(ax)) if a.running() => {
+                    Some(hover_preview::IconInfo { app: a.clone(), icon: self.icon_for(ix, 48.0, cx), icon_small: self.icon_for(ix, 16.0, cx), anchor_x: ax, glass: self.glass.clone() })
                 }
                 _ => None,
             };
-            // (the preview is placed on the monitor of the dock the pointer is on; while a panel is open on another monitor's dock the
-            // pop-ups belong to that one, and no preview opens here)
-            let info = info.filter(|_| host::claim_active(self.mon, cx));
-            // (nor while a panel is open: the pointer did not come to the icon, the layout moved it there; issue 570)
-            let info = info.filter(|_| !super::panel::is_open(cx));
-            hover_preview::icon_hover(info, cx);
+            let active_mon = host::claim_active(self.mon, cx);
+            let allowed = active_mon && !super::panel::is_open(cx);
+            hover_preview::icon_hover(info.filter(|_| allowed), cx);
+            let tip = if allowed {
+                anchor_x.and_then(|ax| self.item_tip_anchor(ix, ax, cx))
+            } else {
+                None
+            };
+            dock_tip::hover(tip, cx);
         } else if self.hover_ix == Some(ix) {
             // (a leave that arrives after the next icon's enter is not news)
             self.hover_ix = None;
             hover_preview::icon_hover(None, cx);
+            dock_tip::dismiss(cx);
         }
     }
 
@@ -1255,6 +1282,7 @@ impl MiddleIsland {
         }
         // (a click answers the question a preview asks: it goes)
         hover_preview::clicked(cx);
+        dock_tip::dismiss(cx);
         match self.items.get(ix).cloned() {
             Some(DockItem::App(app)) => self.click_app(ix, app, cx),
             Some(DockItem::Place(p)) => super::actions::open_place(p),
@@ -1376,6 +1404,7 @@ impl MiddleIsland {
         // (no preview, and none to come)
         self.hover_ix = None;
         hover_preview::icon_hover(None, cx);
+        dock_tip::dismiss(cx);
         self.watch_drag(cx);
         cx.notify();
     }
