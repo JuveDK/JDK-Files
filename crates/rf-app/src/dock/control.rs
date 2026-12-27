@@ -148,6 +148,10 @@ pub struct Keys {
     pub notif_banners: (bool, bool),
     /// Global window & menu close glass disintegration `(enabled, style)`.
     pub window_shatter: (bool, rf_win::dock::shatter::ShatterStyle),
+    /// Whether Windows' minimize/restore flight animation stays enabled while the taskbar is hidden.
+    pub minimize_flight: bool,
+    /// Deterministic fingerprint of all radial HUD appearance, animation, and taskbar trigger settings.
+    pub radial_sig: u64,
     /// The right island's own buttons: their order and which are hidden. The island draws them from the settings it holds.
     pub status: [Vec<String>; 2],
     /// The side islands are as tall as the middle one: the running dock lays its islands out again.
@@ -245,6 +249,32 @@ pub struct Keys {
     pub text_color: String,
 }
 
+fn radial_signature(s: &Settings) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.context_menu_radial.hash(&mut h);
+    s.dock_radial_taskbar.hash(&mut h);
+    s.dock_radial_trigger.hash(&mut h);
+    s.radial_max_icons.hash(&mut h);
+    s.radial_scale.hash(&mut h);
+    s.radial_icon_size.hash(&mut h);
+    s.radial_icon_style.hash(&mut h);
+    s.radial_backdrop.hash(&mut h);
+    s.radial_bg_opacity.hash(&mut h);
+    s.radial_ring_opacity.hash(&mut h);
+    s.radial_icon_color.hash(&mut h);
+    s.radial_ring_color.hash(&mut h);
+    s.radial_bg_color.hash(&mut h);
+    s.radial_anim.hash(&mut h);
+    s.radial_anim_ms.hash(&mut h);
+    s.radial_show_labels.hash(&mut h);
+    s.radial_show_quick.hash(&mut h);
+    s.radial_show_submenus.hash(&mut h);
+    s.radial_show_more.hash(&mut h);
+    s.radial_hidden_icons.hash(&mut h);
+    h.finish()
+}
+
 impl Keys {
     pub fn of(s: &Settings) -> Keys {
         Keys {
@@ -262,6 +292,8 @@ impl Keys {
             own_notifications: s.dock_own_notifications,
             notif_banners: (s.dock_notif_banners, s.dock_notif_mute_windows),
             window_shatter: (s.dock_window_shatter, s.window_shatter_style()),
+            minimize_flight: s.dock_minimize_flight,
+            radial_sig: radial_signature(s),
             status: [s.dock_status_order.clone(), s.dock_status_hidden.clone()],
             side_tall: s.dock_side_tall,
             seasonal: crate::seasonal::dock_decorated(s),
@@ -687,7 +719,11 @@ mod tests {
     }
 
     fn keys(reserve: bool, city: &str) -> Keys {
-        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, own_control_centre: true, volume_mixer: false, own_calendar: true, own_notifications: true, notif_banners: (true, true), window_shatter: (true, rf_win::dock::shatter::ShatterStyle::Crackle), status: Default::default(), side_tall: false, side_same: true, side_size: 100, tray_compact: false, tray_two_rows: false, tray_all_icons: false, show_desktop: false, clock_seconds: false, battery_level: false, labels: false, pins_left: false, apps_left: false, left_centre: None, seasonal: false, hover_previews: true, hyperisland: false, app_menu: true, gap_menu: false, thin_when_maximized: true, compact_when_thin: false, window_titles: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, app_theme: None, start_recommended: true, power_skip_confirmation: false, start_app_overview: false, start_grow: true, start_size: 100, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new(), false, false), shell: [false; 6], corner_radius: 24, preview_size: 100, desktop_live_wallpaper: false, cursor_blur: (false, rf_win::cursor_blur::Params::default().opacity, rf_win::cursor_blur::Params::default().length, rf_win::cursor_blur::Params::default().min_speed, rf_win::cursor_blur::Params::default().hide, false), icon_shadow: false, keep_thin_on_hover: false, window_title_size: crate::settings::DOCK_WINDOW_TITLE_SIZE, clock_hide_date: false, text_color: String::new(), pins_main_only: false }
+        Keys {
+            reserve,
+            city: city.into(),
+            ..Keys::of(&Settings::default())
+        }
     }
 
     #[test]

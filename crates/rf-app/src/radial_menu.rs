@@ -628,8 +628,9 @@ fn open_popup(
                 let hwnd = h.hwnd.get();
                 rf_win::window::set_dark_mode(hwnd, true);
                 crate::glass::keep_out_of_capture(hwnd);
-                // Defer SetWindowPos(SWP_FRAMECHANGED) past `open_window_sync` so GPUI's App RefCell is not re-entered.
-                cx.defer(move |_| strip_square_frame(hwnd));
+                // Run SetWindowPos(SWP_FRAMECHANGED) on the next foreground turn, strictly outside
+                // `open_window_sync` / `flush_effects`, so GPUI's App RefCell is never re-entered.
+                cx.spawn(async move |_| strip_square_frame(hwnd)).detach();
             }
         }
         cx.new(|cx| {
@@ -832,12 +833,18 @@ impl Render for RadialMenuView {
                 window.remove_window();
                 return div().id("jdk-radial-hud-closed").size_full();
             }
-            window.request_animation_frame();
+            let weak = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            });
             ((elapsed / close_dur).clamp(0.0, 1.0), true)
         } else if animate {
             let elapsed = self.opened.elapsed().as_secs_f32() * 1000.0;
             if elapsed < cfg.anim_ms + 16.0 {
-                window.request_animation_frame();
+                let weak = cx.entity().downgrade();
+                window.on_next_frame(move |_, cx| {
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                });
             }
             ((elapsed / cfg.anim_ms).clamp(0.0, 1.0), false)
         } else {

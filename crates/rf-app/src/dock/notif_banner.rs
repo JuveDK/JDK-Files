@@ -848,21 +848,6 @@ fn dismiss_one(slot: usize, id: u32, cx: &mut App) {
     reflow_and_fill(cx);
 }
 
-fn dismiss_group(ids: Vec<u32>, cx: &mut App) {
-    let slots: Vec<usize> = if cx.has_global::<BannerHost>() {
-        let h = cx.global_mut::<BannerHost>();
-        if let Some(w) = h.watch.as_ref() {
-            w.remove_many(ids.clone());
-        }
-        h.queue.retain(|b| !ids.contains(&b.toast.id));
-        h.visible.iter().filter(|a| ids.contains(&a.item.toast.id)).map(|a| a.slot).collect()
-    } else {
-        Vec::new()
-    };
-    release_slots(&slots, cx);
-    reflow_and_fill(cx);
-}
-
 fn open_protocol_uri(uri: String) {
     rf_win::look::win::allow_any_foreground();
     std::thread::spawn(move || {
@@ -1125,8 +1110,6 @@ impl Render for BannerView {
         let app_name = if item.toast.app.trim().is_empty() { t!("Bildirim").to_string() } else { item.toast.app.clone() };
         let title = item.toast.title.clone();
         let body = rf_win::toasts::body_lines(&item.toast.body);
-        let group_ids = item.group_ids.clone();
-        let group_count = group_ids.len();
         let launch_uri = item.links.launch_uri.clone();
         let actions: Vec<ToastAction> = item.links.actions.clone();
         let dragging = self.dragging;
@@ -1167,32 +1150,6 @@ impl Render for BannerView {
                     .gap(px(6.))
                     .child(Icon::new(L::Bell).size(px(13.)).text_color(accent))
                     .child(div().flex_1().min_w_0().truncate().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(text_sec).child(app_name))
-                    .when(group_count > 1, move |d| {
-                        let gids = group_ids.clone();
-                        d.child(
-                            div()
-                                .id(("banner-clear-group", slot))
-                                .h(px(22.))
-                                .px(px(7.))
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .rounded(px(6.))
-                                .bg(chip_bg)
-                                .border_1()
-                                .border_color(chip_border)
-                                .text_size(px(11.))
-                                .text_color(text_main)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(btn_hover))
-                                .child(format!("{} ({})", t!("Grubu temizle"), group_count))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    dismiss_group(gids.clone(), cx);
-                                }),
-                        )
-                    })
                     .child(
                         div()
                             .id(("banner-close-one", slot))

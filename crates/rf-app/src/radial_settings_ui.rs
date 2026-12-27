@@ -115,13 +115,16 @@ const ACCENT_SWATCHES: &[(&str, &str, u32)] = &[
 ];
 
 const BG_SWATCHES: &[(&str, &str, u32)] = &[
-    ("Noche HUD", "#0B1218", 0x0B1218),
-    ("Abisal", "#071A26", 0x071A26),
-    ("Bosque", "#0B1F16", 0x0B1F16),
-    ("Grafito", "#171A21", 0x171A21),
-    ("Negro", "#000000", 0x000000),
-    ("Púrpura", "#1B1028", 0x1B1028),
-    ("Hielo", "#E2E8F0", 0xE2E8F0),
+    ("Azul Noche", "#1E3A5F", 0x1E3A5F),
+    ("Cian Profundo", "#155E75", 0x155E75),
+    ("Esmeralda", "#166534", 0x166534),
+    ("Índigo", "#3730A3", 0x3730A3),
+    ("Púrpura", "#6B21A8", 0x6B21A8),
+    ("Vino", "#881337", 0x881337),
+    ("Ámbar Oscuro", "#92400E", 0x92400E),
+    ("Grafito", "#334155", 0x334155),
+    ("Negro", "#090C12", 0x090C12),
+    ("Hielo", "#CBD5E1", 0xCBD5E1),
     ("Blanco", "#FFFFFF", 0xFFFFFF),
 ];
 
@@ -554,16 +557,27 @@ fn color_swatch_row(
     );
     for (i, &(name, hex_str, rgb_val)) in swatches.iter().enumerate() {
         let selected = cur_norm == hex_str;
+        let r = ((rgb_val >> 16) & 0xFF) as f32 / 255.0;
+        let g = ((rgb_val >> 8) & 0xFF) as f32 / 255.0;
+        let b = (rgb_val & 0xFF) as f32 / 255.0;
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
         let fill: Hsla = gpui_kit::rgb(rgb_val).into();
+        let check_color = if luma > 0.58 { gpui_kit::rgb(0x0F172A).into() } else { white() };
+        let idle_border = if luma < 0.12 { hsla(0.0, 0.0, 1.0, 0.35) } else { p.border };
         row = row.child(
             div()
                 .id((prefix, i))
-                .size(px(22.0))
+                .size(px(24.0))
                 .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
                 .bg(fill)
                 .border_2()
-                .border_color(if selected { p.accent } else { p.border })
+                .border_color(if selected { p.accent } else { idle_border })
                 .cursor_pointer()
+                .hover(|st| st.opacity(0.92))
+                .when(selected, |d| d.child(Icon::new(L::Check).size(px(12.0)).text_color(check_color)))
                 .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(name).build(w, cx))
                 .on_click(move |_, _, cx| settings::update(cx, |s| set(s, hex_str.to_string()))),
         );
