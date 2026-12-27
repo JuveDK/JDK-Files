@@ -655,11 +655,10 @@ impl Render for LeftIsland {
                 })
                 .detach();
             }
-            start_button::custom_logo(img.clone(), frames, k, scale_factor).into_any_element()
+            start_button::custom_logo(img.clone(), frames, k, scale_factor, aura_src.color_at(0.08)).into_any_element()
         } else {
-            start_button::logo(frames, k, scale_factor, pal.mix, crate::seasonal::on_dock(cx)).into_any_element()
+            start_button::logo(frames, k, scale_factor, pal.mix, crate::seasonal::on_dock(cx), aura_src.color_at(0.08)).into_any_element()
         };
-        let logo_el = super::icon_aura::wrap_sized(logo_el, px(plan::LOGO * k), aura_src.color_at(0.08), plan::LOGO * k);
         let logo = div()
             .id("dock-logo")
             .relative()
@@ -724,12 +723,7 @@ impl Render for LeftIsland {
                     })
             })
             .when(!field_hidden, |d| d.cursor_pointer().hover(move |s| s.bg(pressed)).active(move |s| s.bg(plate)))
-            .child(super::icon_aura::wrap_sized(
-                Icon::new(L::Search).size(px(plan::FIELD_ICON * k)).flex_shrink_0().text_color(secondary).into_any_element(),
-                px(plan::FIELD_ICON * k),
-                aura_src.color_at(0.28),
-                plan::FIELD_ICON * k,
-            ))
+            .child(super::icon_aura::vector_icon(L::Search, plan::FIELD_ICON * k, secondary, aura_src.color_at(0.28)))
             // what is being typed in the panel above is shown here too; the panel's own field takes the keys (this window is never
             // activated, so it cannot)
             .when(!button, |d| {
@@ -789,11 +783,11 @@ impl Render for LeftIsland {
                             cx.defer(move |cx| super::panel::start_field_context_menu(pos, cx));
                         })
                 })
-                .child(super::icon_aura::wrap_sized(
-                    Icon::new(picture_icon(plan::weather_picture(o.code, o.is_day))).size(px(plan::WEATHER_ICON * k)).flex_shrink_0().text_color(pal.text().hsla()).into_any_element(),
-                    px(plan::WEATHER_ICON * k),
-                    aura_src.color_at(0.60),
+                .child(super::icon_aura::vector_icon(
+                    picture_icon(plan::weather_picture(o.code, o.is_day)),
                     plan::WEATHER_ICON * k,
+                    pal.text().hsla(),
+                    aura_src.color_at(0.60),
                 ))
                 .child(text)
         });
@@ -823,7 +817,10 @@ impl Render for LeftIsland {
                     let dot = pal.running_dot(in_front).hsla();
                     let pin_aura = aura_src.color_at(0.72 + 0.24 * ((i as f32 + 0.5) / pin_count));
                     let face: AnyElement = match picture {
-                        Some(im) => super::icon_aura::wrap_sized(gpui_kit::img(im).size(px(24. * k)).into_any_element(), px(24. * k), pin_aura, 24.0 * k),
+                        Some(im) => {
+                            let layer = pin_aura.and_then(|c| super::icon_aura::silhouette_layer(&im, c, 24.0 * k, 24.0 * k));
+                            super::icon_aura::wrap_with_layer_sized(gpui_kit::img(im).size(px(24. * k)).into_any_element(), px(24. * k), layer)
+                        }
                         None => text_14(div(), k).child(plan::initial(&app.name)).into_any_element(),
                     };
                     row = row.child(

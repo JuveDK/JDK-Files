@@ -628,7 +628,7 @@ fn picture_of(st: &TrayState, i: usize, size: f32, scale: f32, pal: Palette, sha
             Some((s, o)) => div().relative().size(side).child(super::icon_shadow::layer(s, o)).child(picture).into_any_element(),
             None => picture.into_any_element(),
         };
-        return super::icon_aura::wrap_sized(base, side, aura, side_f);
+        return super::icon_aura::wrap_bitmap_sized(base, img, side, side_f, aura);
     }
     div()
         .size(px(size))
@@ -766,12 +766,7 @@ fn chevron_element(
         .cursor_pointer()
         .when(chevron_hot, |d| d.bg(if target == Some(DropTarget::Chevron) { drop_bg } else { hover_bg }))
         .when(pressed == Some(Source::Chevron), |d| d.bg(press_bg))
-        .child(super::icon_aura::wrap_sized(
-            Icon::new(L::ChevronUp).size(px(glyph)).text_color(pal.text_secondary().hsla()).into_any_element(),
-            px(glyph),
-            aura,
-            glyph,
-        ));
+        .child(super::icon_aura::vector_icon(L::ChevronUp, glyph, pal.text_secondary().hsla(), aura));
     wire(chevron, Source::Chevron)
 }
 

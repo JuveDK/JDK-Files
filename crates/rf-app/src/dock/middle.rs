@@ -1906,7 +1906,10 @@ impl Render for MiddleIsland {
                     let aura = aura_src.color_at((x + w * 0.5 - aura_x0) / aura_span);
                     let shown = self.icon_srcs.get(ix).and_then(|k| k.as_ref()).and_then(|(key, _)| self.levels.get(key).map(|l| l.pick(drawn_px).clone()).or_else(|| self.icons.get(key)));
                     let picture: AnyElement = match shown {
-                        Some(img) => super::icon_aura::wrap_full(gpui_kit::img(img).size_full().into_any_element(), aura, icon_side * k),
+                        Some(img) => {
+                            let layer = aura.and_then(|c| super::icon_aura::silhouette_layer(&img, c, icon_side * k, icon_side * k));
+                            super::icon_aura::wrap_with_layer_full(gpui_kit::img(img).size_full().into_any_element(), layer)
+                        }
                         None => div()
                             .size_full()
                             .rounded(u(icon_side * 0.22))
@@ -2061,11 +2064,12 @@ impl Render for MiddleIsland {
                     let under = shadow_o.zip(self.icon_srcs.get(ix).and_then(|k| k.as_ref())).and_then(|(o, (key, _))| Some((self.levels.get(key)?.shadow(drawn_px)?, o)));
                     let picture: AnyElement = match shown {
                         Some(img) => {
+                            let layer = aura.and_then(|c| super::icon_aura::silhouette_layer(&img, c, w * k, w * k));
                             let base: AnyElement = match under {
                                 Some((s, o)) => div().relative().size_full().child(super::icon_shadow::layer(s, o)).child(gpui_kit::img(img).size_full()).into_any_element(),
                                 None => gpui_kit::img(img).size_full().into_any_element(),
                             };
-                            super::icon_aura::wrap_full(base, aura, w * k)
+                            super::icon_aura::wrap_with_layer_full(base, layer)
                         }
                         None => div()
                             .size_full()

@@ -505,7 +505,7 @@ impl StartButton {
 /// The logo for the diagonals' `frames` at the dock's size `k` on a screen of `scale_factor` device px per logical px, on a glass of
 /// lightness `light`: four squares of the gradient placed by [`layout`] in a box of a fixed size.
 /// `snow`: the New Year's snow on the two top squares (`seasonal.rs`), which moves with them.
-pub fn logo(frames: [Frame; DIAGONALS], k: f32, scale_factor: f32, light: f32, snow: bool) -> impl IntoElement {
+pub fn logo(frames: [Frame; DIAGONALS], k: f32, scale_factor: f32, light: f32, snow: bool, aura: Option<Hsla>) -> impl IntoElement {
     let (side, placed, rest) = layout(frames, k, scale_factor);
     let logical = move |device: f32| px(device / scale_factor);
     let radius = px(CORNER * k);
@@ -515,15 +515,17 @@ pub fn logo(frames: [Frame; DIAGONALS], k: f32, scale_factor: f32, light: f32, s
         let f = frames[row + col];
         let (from, to) = square_stops_on(row, col, rest.square as f32, rest.gap as f32, light);
         let (from, to) = (lifted(from, f.glow, f.spread, light), lifted(to, f.glow, f.spread, light));
-        squares.push(
-            div()
-                .absolute()
-                .left(logical(p.x as f32))
-                .top(logical(p.y as f32))
-                .size(logical(p.side as f32))
-                .rounded(radius)
-                .bg(linear_gradient(135., linear_color_stop(rgb(from), STOP_START), linear_color_stop(rgb(to), STOP_END))),
-        );
+        let mut sq = div()
+            .absolute()
+            .left(logical(p.x as f32))
+            .top(logical(p.y as f32))
+            .size(logical(p.side as f32))
+            .rounded(radius)
+            .bg(linear_gradient(135., linear_color_stop(rgb(from), STOP_START), linear_color_stop(rgb(to), STOP_END)));
+        if let Some(c) = aura {
+            sq = sq.shadow(super::icon_aura::start_square_shadows(c, k));
+        }
+        squares.push(sq);
     }
     let caps = if snow {
         placed[..2].iter().map(|p| crate::seasonal::snow_on_square(f32::from(logical(p.x as f32)), f32::from(logical(p.y as f32)), f32::from(logical(p.side as f32)), light < 0.5)).collect()
@@ -711,9 +713,10 @@ fn raster_start_svg(svg: &[u8], px_size: u32) -> Option<Arc<RenderImage>> {
 }
 
 /// Renders a custom Start button image inside the full [`super::plan::LOGO`] slot, preserving hover/press scale animation.
-pub fn custom_logo(img: Arc<RenderImage>, frames: [Frame; DIAGONALS], k: f32, _scale_factor: f32) -> impl IntoElement {
+pub fn custom_logo(img: Arc<RenderImage>, frames: [Frame; DIAGONALS], k: f32, _scale_factor: f32, aura: Option<Hsla>) -> impl IntoElement {
     let box_side = super::plan::LOGO * k;
     let draw_side = (box_side * frames[0].scale.clamp(0.5, OVERSHOOT)).max(4.0);
+    let pic = gpui_kit::img(img.clone()).size(px(draw_side)).object_fit(ObjectFit::Contain).into_any_element();
     div()
         .relative()
         .flex()
@@ -721,7 +724,7 @@ pub fn custom_logo(img: Arc<RenderImage>, frames: [Frame; DIAGONALS], k: f32, _s
         .justify_center()
         .flex_none()
         .size(px(box_side))
-        .child(gpui_kit::img(img).size(px(draw_side)).object_fit(ObjectFit::Contain))
+        .child(super::icon_aura::wrap_bitmap_sized(pic, &img, px(draw_side), draw_side, aura))
 }
 
 #[cfg(test)]

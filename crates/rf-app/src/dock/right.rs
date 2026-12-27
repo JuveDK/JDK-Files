@@ -728,12 +728,7 @@ fn icon_button(id: &'static str, icon: L, pal: Palette, k: f32, aura: Option<Hsl
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(pressed))
         // (18, not 16: the island's symbols looked small for its height, issue 455)
-        .child(super::icon_aura::wrap_sized(
-            Icon::new(icon).size(px(glyph)).text_color(pal.text().hsla()).into_any_element(),
-            px(glyph),
-            aura,
-            glyph,
-        ))
+        .child(super::icon_aura::vector_icon(icon, glyph, pal.text().hsla(), aura))
 }
 
 /// The network button. A Wi-Fi signal of fewer than full bars is drawn over the whole symbol in a faint tone, as Windows' taskbar
@@ -745,13 +740,6 @@ fn network_button(icon: L, pal: Palette, k: f32, aura: Option<Hsla>) -> gpui::An
     }
     let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
     let glyph_f = STATUS_GLYPH * k;
-    let glyph = px(glyph_f);
-    let stacked = div()
-        .relative()
-        .size(glyph)
-        .child(Icon::new(L::Wifi).size(glyph).text_color(pal.text().hsla().opacity(0.3)))
-        .child(div().absolute().top_0().left_0().child(Icon::new(icon).size(glyph).text_color(pal.text().hsla())))
-        .into_any_element();
     div()
         .id("dock-network")
         .size(px(plan::BUTTON * k))
@@ -762,7 +750,7 @@ fn network_button(icon: L, pal: Palette, k: f32, aura: Option<Hsla>) -> gpui::An
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(pressed))
-        .child(super::icon_aura::wrap_sized(stacked, glyph, aura, glyph_f))
+        .child(super::icon_aura::vector_wifi(icon, glyph_f, pal.text().hsla(), aura))
         .into_any_element()
 }
 
@@ -791,12 +779,7 @@ fn battery_button(cx: &App, pal: Palette, k: f32, aura: Option<Hsla>) -> gpui::A
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(pressed))
-        .child(super::icon_aura::wrap_sized(
-            Icon::new(icon).size(px(14. * k)).text_color(color).into_any_element(),
-            px(14. * k),
-            aura,
-            14.0 * k,
-        ));
+        .child(super::icon_aura::vector_icon(icon, 14.0 * k, color, aura));
     if let Some(p) = snap.percent {
         b = b.child(
             div().text_size(px(9. * k)).line_height(px(10. * k)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(color).child(SharedString::from(format!("{p}%"))),
@@ -856,7 +839,7 @@ fn ime_button(icon: Option<std::sync::Arc<RenderImage>>, pal: Palette, k: f32, a
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(pressed))
-        .child(super::icon_aura::wrap_sized(gpui_kit::img(icon).size(px(20. * k)).into_any_element(), px(20. * k), aura, 20.0 * k))
+        .child(super::icon_aura::wrap_bitmap_sized(gpui_kit::img(icon.clone()).size(px(20. * k)).into_any_element(), &icon, px(20. * k), 20.0 * k, aura))
         .into_any_element()
 }
 
@@ -971,12 +954,7 @@ fn bell_button(pal: Palette, badge: Option<usize>, k: f32, aura: Option<Hsla>, o
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(pressed))
-        .child(super::icon_aura::wrap_sized(
-            Icon::new(L::Bell).size(px(glyph)).text_color(pal.text().hsla()).into_any_element(),
-            px(glyph),
-            aura,
-            glyph,
-        ))
+        .child(super::icon_aura::vector_icon(L::Bell, glyph, pal.text().hsla(), aura))
         .when_some(badge, |d, count| {
             d.child(
                 div()
