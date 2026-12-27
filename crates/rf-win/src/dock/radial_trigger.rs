@@ -14,9 +14,9 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, M
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, HHOOK, KillTimer, MSG, MSLLHOOKSTRUCT,
-    PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT, WM_TIMER,
+    CallNextHookEx, DispatchMessageW, GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, GetMessageW, HHOOK,
+    KillTimer, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT, WM_TIMER, WindowFromPoint,
 };
 
 /// How the global Taskbar Radial HUD menu is triggered.
@@ -70,6 +70,7 @@ const HOLD_MS: u32 = 220;
 
 static MODE: AtomicU8 = AtomicU8::new(0);
 static HOLD_PENDING: AtomicBool = AtomicBool::new(false);
+static SWALLOWED_DOWN: AtomicBool = AtomicBool::new(false);
 static HOLD_X: AtomicI32 = AtomicI32::new(0);
 static HOLD_Y: AtomicI32 = AtomicI32::new(0);
 static HOOK_TID: AtomicU32 = AtomicU32::new(0);
@@ -165,6 +166,7 @@ pub fn set_mode(mode: RadialTriggerMode, on_trigger: impl Fn(RadialTriggerEvent)
 pub fn stop() {
     MODE.store(RadialTriggerMode::Off as u8, Ordering::Release);
     HOLD_PENDING.store(false, Ordering::Release);
+    SWALLOWED_DOWN.store(false, Ordering::Release);
     let tid = HOOK_TID.swap(0, Ordering::AcqRel);
     if tid != 0 {
         // SAFETY: Posts `WM_QUIT` to our own hook thread to exit its `GetMessageW` loop cleanly.
@@ -221,6 +223,43 @@ fn is_alt_pressed() -> bool {
     unsafe { (GetAsyncKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0 }
 }
 
+/// True only for Windows desktop / shell wallpaper surfaces (never for regular app windows).
+pub fn is_desktop_surface_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) || class.eq_ignore_ascii_case("Progman")
+        || class.eq_ignore_ascii_case("WorkerW")
+        || class.eq_ignore_ascii_case("Shell_TrayWnd")
+        || class.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+}
+
+/// Returns `true` only when `pt` is directly over the desktop background (Windows Explorer
+/// desktop or JDK-Files' desktop cover) — never over any application window so apps keep full
+/// ownership of their own middle-mouse-button actions.
+fn is_cursor_over_desktop(pt: POINT) -> bool {
+    // SAFETY: Read-only Win32 window-under-cursor & class-name inspection.
+    unsafe {
+        let hwnd = WindowFromPoint(pt);
+        if hwnd.0.is_null() {
+            return true;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let top = if root.0.is_null() { hwnd } else { root };
+        let raw = top.0 as isize;
+        if crate::desktop::cover::is_cover(raw) || crate::desktop::cover::is_marked_cover(raw) {
+            return true;
+        }
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(top, &mut buf);
+        if len <= 0 {
+            return false;
+        }
+        let class = String::from_utf16_lossy(&buf[..len as usize]);
+        is_desktop_surface_class(&class)
+    }
+}
+
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // SAFETY: Standard Win32 `WH_MOUSE_LL` callback; fast non-blocking inspection only.
     unsafe {
@@ -235,36 +274,37 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         if msg != WM_MBUTTONDOWN && msg != WM_MBUTTONUP {
             return CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam);
         }
-        // Never interfere with fullscreen games (e.g. Dota 2 middle-mouse camera drag).
-        if super::game_timer::is_fullscreen_game_active() {
+        // Only swallow WM_MBUTTONUP when we actually swallowed its matching WM_MBUTTONDOWN.
+        if msg == WM_MBUTTONUP {
             HOLD_PENDING.store(false, Ordering::Release);
+            let _ = KillTimer(None, HOLD_TIMER_ID);
+            if SWALLOWED_DOWN.swap(false, Ordering::AcqRel) {
+                return LRESULT(1);
+            }
             return CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam);
         }
         let info = *(lparam.0 as *const MSLLHOOKSTRUCT);
-        match (mode, msg) {
-            (RadialTriggerMode::Direct, WM_MBUTTONDOWN) => {
+        // Never trigger over fullscreen games or over ANY application window (only on the desktop).
+        if super::game_timer::is_fullscreen_game_active() || !is_cursor_over_desktop(info.pt) {
+            HOLD_PENDING.store(false, Ordering::Release);
+            return CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam);
+        }
+        match mode {
+            RadialTriggerMode::Direct => {
+                SWALLOWED_DOWN.store(true, Ordering::Release);
                 emit_trigger(info.pt.x, info.pt.y);
                 return LRESULT(1);
             }
-            (RadialTriggerMode::Direct, WM_MBUTTONUP) => {
-                return LRESULT(1);
-            }
-            (RadialTriggerMode::AltMiddle, WM_MBUTTONDOWN) if is_alt_pressed() => {
+            RadialTriggerMode::AltMiddle if is_alt_pressed() => {
+                SWALLOWED_DOWN.store(true, Ordering::Release);
                 emit_trigger(info.pt.x, info.pt.y);
                 return LRESULT(1);
             }
-            (RadialTriggerMode::AltMiddle, WM_MBUTTONUP) if is_alt_pressed() => {
-                return LRESULT(1);
-            }
-            (RadialTriggerMode::Hold, WM_MBUTTONDOWN) => {
+            RadialTriggerMode::Hold => {
                 HOLD_X.store(info.pt.x, Ordering::Release);
                 HOLD_Y.store(info.pt.y, Ordering::Release);
                 HOLD_PENDING.store(true, Ordering::Release);
                 let _ = SetTimer(Some(HWND::default()), HOLD_TIMER_ID, HOLD_MS, None);
-            }
-            (RadialTriggerMode::Hold, WM_MBUTTONUP) => {
-                HOLD_PENDING.store(false, Ordering::Release);
-                let _ = KillTimer(None, HOLD_TIMER_ID);
             }
             _ => {}
         }
@@ -283,5 +323,18 @@ mod tests {
         assert_eq!(RadialTriggerMode::from_setting(true, "hold"), RadialTriggerMode::Hold);
         assert_eq!(RadialTriggerMode::from_setting(true, "alt"), RadialTriggerMode::AltMiddle);
         assert_eq!(RadialTriggerMode::from_setting(true, ""), RadialTriggerMode::Direct);
+    }
+
+    #[test]
+    fn desktop_surface_check_allows_desktop_and_blocks_app_windows() {
+        assert!(is_desktop_surface_class("Progman"));
+        assert!(is_desktop_surface_class("WorkerW"));
+        assert!(is_desktop_surface_class("workerw"));
+        assert!(is_desktop_surface_class("Shell_TrayWnd"));
+        assert!(!is_desktop_surface_class("Chrome_WidgetWin_1"));
+        assert!(!is_desktop_surface_class("OperaWindowClass"));
+        assert!(!is_desktop_surface_class("CabinetWClass"));
+        assert!(!is_desktop_surface_class("Notepad"));
+        assert!(!is_desktop_surface_class("Zed::Window"));
     }
 }

@@ -1179,6 +1179,29 @@ impl MiddleIsland {
         self.left_pins.iter().map(|(a, key, _)| (a.clone(), self.levels.get(key).map(|l| l.pick(px).clone()).or_else(|| self.icons.get(key)))).collect()
     }
 
+    fn cached_icon_for_key(&self, key: &str) -> Option<std::sync::Arc<RenderImage>> {
+        self.levels.get(key).map(|l| l.pick(48.0).clone()).or_else(|| self.icons.get(key))
+    }
+
+    fn build_radial_entry(
+        app: &rf_win::dock::DockApp,
+        icon: Option<std::sync::Arc<RenderImage>>,
+        fg: isize,
+    ) -> crate::radial_menu::RadialEntry {
+        let active = app.windows.contains(&fg);
+        let app_clone = app.clone();
+        crate::radial_menu::RadialEntry::taskbar_app(
+            app.name.clone(),
+            icon,
+            app.running(),
+            active,
+            move |_| {
+                let cur_fg = rf_win::dock::foreground_root();
+                super::actions::click_app(&app_clone, cur_fg);
+            },
+        )
+    }
+
     /// Snapshots every taskbar/dock app (left pins + pinned & running middle items) with its cached HD icon
     /// for the global 3-ring Taskbar Radial HUD menu.
     pub(super) fn radial_app_entries(&self) -> Vec<crate::radial_menu::RadialEntry> {
@@ -1187,44 +1210,32 @@ impl MiddleIsland {
         let fg = rf_win::dock::foreground_root();
 
         for (app, key, _) in &self.left_pins {
-            if !seen.insert(app.key.clone()) {
+            if !seen.insert(app.key.to_owned()) {
                 continue;
             }
-            let icon = self.levels.get(key).map(|l| l.pick(48.0).clone()).or_else(|| self.icons.get(key));
-            let active = app.windows.contains(&fg);
-            let app_clone = app.clone();
-            out.push(crate::radial_menu::RadialEntry::taskbar_app(
-                app.name.clone(),
-                icon,
-                app.running(),
-                active,
-                move |_| {
-                    let cur_fg = rf_win::dock::foreground_root();
-                    super::actions::click_app(&app_clone, cur_fg);
-                },
-            ));
+            let icon = self
+                .cached_icon_for_key(key)
+                .or_else(|| self.cached_icon_for_key(&format!("app:{}", app.key)));
+            out.push(Self::build_radial_entry(app, icon, fg));
         }
 
-        for item in &self.items {
+        for (ix, item) in self.items.iter().enumerate() {
             let DockItem::App(app) = item else { continue };
-            if !seen.insert(app.key.clone()) {
+            if !seen.insert(app.key.to_owned()) {
                 continue;
             }
-            let icon = item_icons(item)
-                .and_then(|srcs| srcs.first().map(plan::icon_key))
-                .and_then(|k| self.levels.get(&k).map(|l| l.pick(48.0).clone()).or_else(|| self.icons.get(&k)));
-            let active = app.windows.contains(&fg);
-            let app_clone = app.clone();
-            out.push(crate::radial_menu::RadialEntry::taskbar_app(
-                app.name.clone(),
-                icon,
-                app.running(),
-                active,
-                move |_| {
-                    let cur_fg = rf_win::dock::foreground_root();
-                    super::actions::click_app(&app_clone, cur_fg);
-                },
-            ));
+            let icon = self
+                .icon_srcs
+                .get(ix)
+                .and_then(|opt| opt.as_ref())
+                .and_then(|(k, _)| self.cached_icon_for_key(k))
+                .or_else(|| self.cached_icon_for_key(&format!("app:{}", app.key)))
+                .or_else(|| {
+                    item_icons(item)
+                        .and_then(|srcs| srcs.first().map(plan::icon_key))
+                        .and_then(|k| self.cached_icon_for_key(&k))
+                });
+            out.push(Self::build_radial_entry(app, icon, fg));
         }
         out
     }

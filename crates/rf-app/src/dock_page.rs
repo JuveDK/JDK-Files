@@ -283,7 +283,7 @@ pub(crate) fn entries() -> Vec<Entry> {
             dock,
             L::CircleDot,
             "Menú radial de apps de la barra (Botón central, hasta 3 anillos)",
-            Some("Abre un menú radial HUD con todas las apps de la barra de tareas en hasta 3 niveles concéntricos (se adapta a abanico en orillas/esquinas y se pausa automáticamente en juegos a pantalla completa)."),
+            Some("Abre un menú radial HUD en el escritorio con todas las apps de la barra de tareas en hasta 3 niveles concéntricos (se adapta a abanico en orillas/esquinas y nunca interfiere sobre ventanas de aplicaciones ni juegos)."),
             Control::Pick(
                 |s| {
                     if !s.dock_radial_taskbar {
