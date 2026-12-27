@@ -276,11 +276,11 @@ enum Kind {
     Failed(String),
 }
 
-fn sink() -> Box<dyn AudioSink> {
+fn sink(display_name: Option<&str>) -> Box<dyn AudioSink> {
     if std::env::var_os("RUSTYFILES_MUTE").is_some() {
         return Box::new(rf_player::NullSink::new(48000, 2));
     }
-    rf_player::wasapi_sink().unwrap_or_else(|e| {
+    rf_player::wasapi_sink_named(display_name, None).unwrap_or_else(|e| {
         log::warn!("look audio: {e:#}");
         Box::new(rf_player::NullSink::new(48000, 2))
     })
@@ -442,7 +442,8 @@ impl MediaView {
                     self.probe_first_frame(media.clone(), cx);
                 }
                 let (volume, looping) = (self.volume, self.looping);
-                let mut p = Player::new(media, sink());
+                let title = self.path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+                let mut p = Player::new(media, sink(title.as_deref()));
                 p.set_volume(volume);
                 p.set_loop(looping);
                 p.play();

@@ -753,6 +753,20 @@ pub fn abort(cx: &mut App) {
     release(cx);
 }
 
+/// Detaches a currently open grown panel into an ordinary floating popup (used when the wide
+/// multi-peripheral Control Centre mixer expands horizontally and would otherwise collide with the
+/// middle island). Restores the island's glass and clears the shaped glass crop on the panel HWND.
+pub fn detach_to_popup(cx: &mut App) {
+    let Some((hwnd, dark)) = grow_ref(cx).map(|g| (g.hwnd, g.dark)) else { return };
+    release(cx);
+    later(cx, move || {
+        rf_win::glass::set_options(
+            hwnd,
+            GlassOptions { dark, radius_px: None, cut_corners: false, shape: None, shadow: None },
+        );
+    });
+}
+
 /// The panel's window has been hidden: the island has its glass (it has, since the deadline: this is the net for a deadline that never
 /// ran), the window its region and its system frame (the next opening, grown or not, starts from a plain window), the state is gone.
 pub fn finish(id: PanelId, cx: &mut App) {

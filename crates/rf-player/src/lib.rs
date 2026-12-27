@@ -34,7 +34,7 @@ mod present {
 mod source;
 mod stream;
 
-pub use audio_out::{AudioSink, NullSink, wasapi_sink};
+pub use audio_out::{AudioSink, NullSink, wasapi_sink, wasapi_sink_named};
 pub use clock::Clock;
 pub use convert::to_bgra;
 pub use player::{Player, PlayerState};

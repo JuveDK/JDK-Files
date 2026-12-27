@@ -13,6 +13,11 @@ pub trait AudioSink: Send {
     fn set_volume(&mut self, v: f32);
     /// Kuyruktaki çalınmamış sesi atar (atlamada); `played_frames` sayacı korunur.
     fn flush(&mut self) {}
+    /// Polls for an out-of-band output-device switch request; returns `true` when the sink reopened
+    /// on another device (sample rate or channel count may have changed).
+    fn poll_route(&mut self) -> bool {
+        false
+    }
 }
 
 /// Sessiz çıkış: yazılanı gerçek zamanda "çalar" (yazılandan ileri gitmez). Arabellek 200 ms.
@@ -84,10 +89,15 @@ impl AudioSink for NullSink {
 }
 
 #[cfg(windows)]
-pub use wasapi::wasapi_sink;
+pub use wasapi::{wasapi_sink, wasapi_sink_named};
 
 #[cfg(not(windows))]
 pub fn wasapi_sink() -> anyhow::Result<Box<dyn AudioSink>> {
+    anyhow::bail!("WASAPI audio output is Windows-only")
+}
+
+#[cfg(not(windows))]
+pub fn wasapi_sink_named(_display_name: Option<&str>, _device_id: Option<&str>) -> anyhow::Result<Box<dyn AudioSink>> {
     anyhow::bail!("WASAPI audio output is Windows-only")
 }
 
@@ -95,15 +105,61 @@ pub fn wasapi_sink() -> anyhow::Result<Box<dyn AudioSink>> {
 mod wasapi {
     use super::AudioSink;
     use anyhow::Context;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
     use windows::Win32::Media::Audio::{
         AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient,
-        IAudioClock, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
+        IAudioClock, IAudioRenderClient, IAudioSessionControl, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
+        WAVEFORMATEXTENSIBLE, eConsole, eRender,
     };
     use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
+    use windows::core::{GUID, PCWSTR};
 
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
     /// Arabellek süresi (100 ns birimi): 100 ms.
     const BUFFER_HNS: i64 = 1_000_000;
+    const ROUTE_POLL_EVERY: Duration = Duration::from_millis(200);
+
+    static SESSION_SEQ: AtomicU32 = AtomicU32::new(1);
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn next_session_guid() -> GUID {
+        let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_nanos() as u64);
+        let b = ts.to_le_bytes();
+        // Marker 0x4A44 ("JD") in data3 lets the dock mixer identify independent JDK-Files media sessions.
+        GUID::from_values(pid ^ seq.rotate_left(13), seq as u16, 0x4A44, b)
+    }
+
+    fn guid_hex(g: &GUID) -> String {
+        let mut s = format!("{:08x}{:04x}{:04x}", g.data1, g.data2, g.data3);
+        for byte in g.data4 {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{byte:02x}");
+        }
+        s
+    }
+
+    fn route_file(g: &GUID) -> PathBuf {
+        std::env::temp_dir().join("jdkfiles-audio-routes").join(format!("{}.route", guid_hex(g)))
+    }
+
+    struct OpenClient {
+        client: IAudioClient,
+        render: IAudioRenderClient,
+        clock: IAudioClock,
+        clock_freq: u64,
+        buffer_frames: u32,
+        rate: u32,
+        channels: u16,
+    }
 
     struct Wasapi {
         client: IAudioClient,
@@ -118,6 +174,9 @@ mod wasapi {
         paused: bool,
         /// Atlamada temizlenen kuyruk saat konumunu geri götürmesin diye eklenen düzeltme.
         played_offset: u64,
+        session_guid: Option<GUID>,
+        display_name: Option<String>,
+        last_route_check: Instant,
     }
 
     // WASAPI nesneleri serbest iş parçacıklıdır (MTA); çıkış tek bir iş parçacığından sürülür.
@@ -139,23 +198,29 @@ mod wasapi {
         }
     }
 
-    /// Varsayılan hoparlöre paylaşımlı modda açılan çıkış (aygıtın örnekleme hızı ve kanal sayısıyla, 32 bit kayan nokta).
-    pub fn wasapi_sink() -> anyhow::Result<Box<dyn AudioSink>> {
+    fn ensure_com() {
         thread_local! {
             static COM_MTA: ComMta = ComMta::enter();
         }
         COM_MTA.with(|_| {});
+    }
+
+    fn open_client(device_id: Option<&str>, session_guid: Option<&GUID>, display_name: Option<&str>) -> anyhow::Result<OpenClient> {
+        ensure_com();
         unsafe {
             let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).context("MMDeviceEnumerator")?;
-            let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).context("default audio endpoint")?;
+            let dev = match device_id.filter(|id| !id.trim().is_empty()) {
+                Some(id) => {
+                    let w = wide(id);
+                    en.GetDevice(PCWSTR(w.as_ptr())).or_else(|_| en.GetDefaultAudioEndpoint(eRender, eConsole)).context("audio endpoint")?
+                }
+                None => en.GetDefaultAudioEndpoint(eRender, eConsole).context("default audio endpoint")?,
+            };
             let mut client: IAudioClient = dev.Activate(CLSCTX_ALL, None).context("IAudioClient")?;
             let mix = client.GetMixFormat()?;
             let wf = *mix;
             let rate = wf.nSamplesPerSec;
             let mut channels = wf.nChannels;
-            // The engine's own mix format, when it is 32-bit float (it nearly always is), is taken as it is: it carries the speakers'
-            // channel mask. A plain WAVEFORMATEX with more than two channels has none, and some devices refuse it with "the parameter
-            // is incorrect" (issue 660: a headset whose mix is 7.1 played nothing). Then plain float with conversion, then stereo.
             let float_mix = wf.wBitsPerSample == 32
                 && (wf.wFormatTag == WAVE_FORMAT_IEEE_FLOAT || (wf.wFormatTag == 0xFFFE && (*(mix as *const WAVEFORMATEXTENSIBLE)).SubFormat.data1 == 3));
             let plain = |ch: u16| WAVEFORMATEX {
@@ -168,40 +233,64 @@ mod wasapi {
                 cbSize: 0,
             };
             let convert = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            let guid_ptr = session_guid.map(|g| g as *const GUID);
             let mut result = if float_mix {
-                client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, mix, None)
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, mix, guid_ptr)
             } else {
-                client.Initialize(AUDCLNT_SHAREMODE_SHARED, convert, BUFFER_HNS, 0, &plain(channels), None)
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, convert, BUFFER_HNS, 0, &plain(channels), guid_ptr)
             };
             if result.is_err() && float_mix {
                 client = dev.Activate(CLSCTX_ALL, None).context("IAudioClient")?;
-                result = client.Initialize(AUDCLNT_SHAREMODE_SHARED, convert, BUFFER_HNS, 0, &plain(channels), None);
+                result = client.Initialize(AUDCLNT_SHAREMODE_SHARED, convert, BUFFER_HNS, 0, &plain(channels), guid_ptr);
             }
             if result.is_err() && channels > 2 {
                 client = dev.Activate(CLSCTX_ALL, None).context("IAudioClient")?;
                 channels = 2;
-                result = client.Initialize(AUDCLNT_SHAREMODE_SHARED, convert, BUFFER_HNS, 0, &plain(2), None);
+                result = client.Initialize(AUDCLNT_SHAREMODE_SHARED, convert, BUFFER_HNS, 0, &plain(2), guid_ptr);
             }
             CoTaskMemFree(Some(mix as *const _));
             result?;
+            if let Some(name) = display_name.filter(|s| !s.trim().is_empty())
+                && let Ok(ctrl) = client.GetService::<IAudioSessionControl>()
+            {
+                let w = wide(name);
+                let _ = ctrl.SetDisplayName(PCWSTR(w.as_ptr()), std::ptr::null());
+            }
             let buffer_frames = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             let clock: IAudioClock = client.GetService()?;
             let clock_freq = clock.GetFrequency()?;
-            Ok(Box::new(Wasapi {
-                client,
-                render,
-                clock,
-                clock_freq,
-                buffer_frames,
-                rate,
-                channels,
-                volume: 1.0,
-                started: false,
-                paused: true,
-                played_offset: 0,
-            }))
+            Ok(OpenClient { client, render, clock, clock_freq, buffer_frames, rate, channels })
         }
+    }
+
+    /// Varsayılan hoparlöre paylaşımlı modda açılan çıkış (aygıtın örnekleme hızı ve kanal sayısıyla, 32 bit kayan nokta).
+    pub fn wasapi_sink() -> anyhow::Result<Box<dyn AudioSink>> {
+        wasapi_sink_named(None, None)
+    }
+
+    /// Opens a shared-mode WASAPI render sink with an optional per-playback display name and
+    /// explicit output device id. Each named sink gets a unique session GUID so the dock mixer can
+    /// control volume and live-switch output peripherals independently per open media file.
+    pub fn wasapi_sink_named(display_name: Option<&str>, device_id: Option<&str>) -> anyhow::Result<Box<dyn AudioSink>> {
+        let session_guid = display_name.filter(|s| !s.trim().is_empty()).map(|_| next_session_guid());
+        let open = open_client(device_id, session_guid.as_ref(), display_name)?;
+        Ok(Box::new(Wasapi {
+            client: open.client,
+            render: open.render,
+            clock: open.clock,
+            clock_freq: open.clock_freq,
+            buffer_frames: open.buffer_frames,
+            rate: open.rate,
+            channels: open.channels,
+            volume: 1.0,
+            started: false,
+            paused: true,
+            played_offset: 0,
+            session_guid,
+            display_name: display_name.map(str::to_owned),
+            last_route_check: Instant::now(),
+        }))
     }
 
     impl Wasapi {
@@ -278,12 +367,55 @@ mod wasapi {
                 self.started = true;
             }
         }
+        fn poll_route(&mut self) -> bool {
+            let Some(guid) = self.session_guid else { return false };
+            if self.last_route_check.elapsed() < ROUTE_POLL_EVERY {
+                return false;
+            }
+            self.last_route_check = Instant::now();
+            let path = route_file(&guid);
+            let Ok(target) = std::fs::read_to_string(&path) else { return false };
+            let _ = std::fs::remove_file(&path);
+            let target = target.trim();
+            if target.is_empty() {
+                return false;
+            }
+            let before = self.played_frames();
+            let Ok(next) = open_client(Some(target), Some(&guid), self.display_name.as_deref()) else {
+                return false;
+            };
+            // SAFETY: COM MTA is active on this thread; `Stop` on an owned `IAudioClient` is safe.
+            unsafe {
+                let _ = self.client.Stop();
+            }
+            self.client = next.client;
+            self.render = next.render;
+            self.clock = next.clock;
+            self.clock_freq = next.clock_freq;
+            self.buffer_frames = next.buffer_frames;
+            self.rate = next.rate;
+            self.channels = next.channels;
+            self.played_offset = before;
+            self.started = false;
+            if !self.paused {
+                // SAFETY: COM MTA is active; `next.client` is initialized and ready to start.
+                unsafe {
+                    let _ = self.client.Start();
+                }
+                self.started = true;
+            }
+            true
+        }
     }
 
     impl Drop for Wasapi {
         fn drop(&mut self) {
+            // SAFETY: Owned `IAudioClient` stopped cleanly before drop.
             unsafe {
                 let _ = self.client.Stop();
+            }
+            if let Some(guid) = self.session_guid {
+                let _ = std::fs::remove_file(route_file(&guid));
             }
         }
     }

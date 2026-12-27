@@ -329,7 +329,8 @@ impl Hooks for CcHooks {
         let _ = self.handle.update(cx, |v, window, cx| v.on_hidden(window, cx));
     }
     fn size(&self, cx: &App) -> (f32, f32) {
-        (super::cc_model::WIDTH, self.view.read(cx).height(cx))
+        let v = self.view.read(cx);
+        (v.width(cx), v.height(cx))
     }
     fn redraw(&self, cx: &mut App) {
         let _ = self.handle.update(cx, |_, window, _| window.refresh());
@@ -802,15 +803,20 @@ fn refit(id: PanelId, size: Option<(f32, f32)>, cx: &mut App) {
     let Some((scale, work)) = host::monitor_work(cx) else { return };
     let Some(glass) = host::current_glass_rect(kind, cx) else { return };
     let size = size.unwrap_or_else(|| hooks.size(cx));
-    let grow_cfg = grow_host::cfg_of(id, cx);
+    let mut grow_cfg = grow_host::cfg_of(id, cx);
     // The islands may have moved since the panel opened (a pinned or launched app widens the middle island): the grown glass is checked
-    // again against them, with the same rule the opening used. One that now lies under another island cannot stay: the panel is put
-    // away at once (a deferred close: this can run inside the panel's own update, which must not be re-entered).
+    // again against them, with the same rule the opening used. For the Control Centre (whose multi-peripheral mixer expands horizontally),
+    // detach cleanly into a floating popup above the dock instead of closing.
     if let Some(cfg) = grow_cfg
         && !grow_host::fits(cfg, glass, centred_for_start(kind, geo::place_on_edge(glass, size, scale, side, work, host::dock_edge(cx)), work, cx), scale, cx)
     {
-        cx.defer(|cx| close(CloseCause::LayoutChanged, cx));
-        return;
+        if id == PanelId::CONTROL_CENTRE {
+            grow_host::detach_to_popup(cx);
+            grow_cfg = None;
+        } else {
+            cx.defer(|cx| close(CloseCause::LayoutChanged, cx));
+            return;
+        }
     }
     let panel_rect = placed(kind, glass, grow_cfg.map_or(size, |cfg| grow_host::panel_size(cfg, size)), scale, side, work, grow_cfg.is_some(), cx);
     let grown = grow_cfg.and_then(|cfg| {

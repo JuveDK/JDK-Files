@@ -23,13 +23,15 @@ use std::sync::Mutex;
 use windows::Win32::Foundation::{CloseHandle, FILETIME, S_OK};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    AudioSessionStateExpired, DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eConsole, eRender,
+    AudioSessionStateExpired, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioSessionControl2, IAudioSessionManager2,
+    IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eConsole, eMultimedia, eRender,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows::Win32::UI::WindowsAndMessaging::{SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
-use windows::core::{Interface, PCWSTR};
+use windows::core::{GUID, HRESULT, HSTRING, Interface, PCWSTR, PWSTR};
 
 use crate::dock::winops;
 use crate::sysstatus::audio;
@@ -180,6 +182,35 @@ struct Session {
     pid: u32,
     system: bool,
     volume: ISimpleAudioVolume,
+    display_name: String,
+    grouping: GUID,
+}
+
+/// Marker written into `GUID::data3` by `rf-player` so each open JDK-Files media window gets an
+/// independent row and live output-device switching in the mixer.
+const OWN_MEDIA_MARKER: u16 = 0x4A44;
+
+fn guid_hex(g: &GUID) -> String {
+    let mut s = format!("{:08x}{:04x}{:04x}", g.data1, g.data2, g.data3);
+    for byte in g.data4 {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{byte:02x}");
+    }
+    s
+}
+
+fn take_pwstr(p: PWSTR) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    // SAFETY: COM-allocated NUL-terminated UTF-16 string freed immediately via `CoTaskMemFree`.
+    let out = unsafe { p.to_string().unwrap_or_default() };
+    unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
+    out
+}
+
+fn is_own_media_session(s: &Session) -> bool {
+    !s.system && s.grouping.data3 == OWN_MEDIA_MARKER && !s.display_name.is_empty() && !s.display_name.starts_with('@')
 }
 
 /// The output devices that are in use, each with its id (the system's own list: `EnumAudioEndpoints`).
@@ -223,7 +254,9 @@ fn device_sessions(dev: &IMMDevice, system: bool) -> Vec<Session> {
             }
             let Ok(pid) = two.GetProcessId() else { continue };
             let Ok(volume) = control.cast::<ISimpleAudioVolume>() else { continue };
-            out.push(Session { pid, system: is_system, volume });
+            let display_name = control.GetDisplayName().map(take_pwstr).unwrap_or_default();
+            let grouping = control.GetGroupingParam().unwrap_or_default();
+            out.push(Session { pid, system: is_system, volume, display_name, grouping });
         }
     }
     out
@@ -313,11 +346,13 @@ pub fn nudge(app_windows: &[isize], all_windows: &[isize], notches: i32) -> Opti
 // list is no slider at all), with the device's own master level, and under it the programs that play THERE. So a row is a program ON
 // A DEVICE: the same program on two devices is two rows, each with the level of its sessions on that device.
 
-/// One program in the mixer, on the device of its section.
+/// One program (or individual JDK-Files media playback) in the mixer, on the device of its section.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MixerApp {
-    /// The program's name (its file's, without ".exe"; empty for the system's own sounds): with the device, what its row is found by
-    /// again.
+    /// Stable key within the device: executable stem for regular apps, empty for system sounds,
+    /// or `"session:<guid_hex>"` for independent JDK-Files media playback windows.
+    pub key: String,
+    /// Display label shown in the mixer (executable stem or media file name).
     pub name: String,
     /// The program's file and, for a packaged app, its package's id (its program lies under `WindowsApps`, which the shell reads no
     /// icon from): what the row's icon is drawn from. Neither for the system's own sounds.
@@ -325,6 +360,10 @@ pub struct MixerApp {
     pub package: Option<String>,
     /// The system's own sounds (Windows' "System sounds" row), no program's.
     pub system: bool,
+    /// Process IDs backing this row's sessions on this device (used for per-app output routing).
+    pub pids: Vec<u32>,
+    /// Present for independent JDK-Files media sessions (`rf-player`): hex GUID for hot device switching.
+    pub route_guid: Option<String>,
     pub level: Level,
 }
 
@@ -353,7 +392,11 @@ pub fn mixer_name(exe: Option<&std::path::Path>, pid: u32) -> String {
 pub fn mixer_rows(sessions: Vec<(String, MixerApp)>) -> Vec<(String, MixerApp)> {
     let mut rows: Vec<(String, MixerApp, Vec<Level>)> = Vec::new();
     for (device, app) in sessions {
-        match rows.iter_mut().find(|(d, a, _)| *d == device && a.name == app.name && a.system == app.system) {
+        let row_key = if app.key.is_empty() && !app.system { app.name.as_str() } else { app.key.as_str() };
+        match rows.iter_mut().find(|(d, a, _)| {
+            let have_key = if a.key.is_empty() && !a.system { a.name.as_str() } else { a.key.as_str() };
+            *d == device && have_key == row_key && a.system == app.system
+        }) {
             Some((_, have, levels)) => {
                 levels.push(app.level);
                 if have.exe.is_none() {
@@ -361,6 +404,12 @@ pub fn mixer_rows(sessions: Vec<(String, MixerApp)>) -> Vec<(String, MixerApp)> 
                 }
                 if have.package.is_none() {
                     have.package = app.package;
+                }
+                let mut seen: std::collections::HashSet<u32> = have.pids.iter().copied().collect();
+                for pid in app.pids {
+                    if seen.insert(pid) {
+                        have.pids.push(pid);
+                    }
                 }
             }
             None => {
@@ -376,7 +425,7 @@ pub fn mixer_rows(sessions: Vec<(String, MixerApp)>) -> Vec<(String, MixerApp)> 
             Some((device, app))
         })
         .collect();
-    out.sort_by_key(|(_, a)| (!a.system, a.name.to_lowercase()));
+    out.sort_by_key(|(_, a)| (!a.system, a.name.to_lowercase(), a.key.clone()));
     out
 }
 
@@ -394,9 +443,32 @@ pub fn mixer_devices(mut devices: Vec<MixerDevice>, rows: Vec<(String, MixerApp)
     devices
 }
 
-/// A session's name in the mixer: its program's, or none for the system's own sounds.
-fn session_name(s: &Session) -> String {
-    if s.system { String::new() } else { mixer_name(crate::tasklist::process_exe_path(s.pid).as_deref(), s.pid) }
+/// Like [`mixer_devices`], but preserves ALL active output peripherals (even idle ones with 0 apps)
+/// so the side-by-side multi-peripheral mixer always shows e.g. Altavoces and Audífonos together
+/// for one-click app routing. System-sounds rows on non-default idle devices are omitted for clarity.
+pub fn mixer_devices_all(mut devices: Vec<MixerDevice>, rows: Vec<(String, MixerApp)>) -> Vec<MixerDevice> {
+    for (device, app) in rows {
+        if let Some(d) = devices.iter_mut().find(|d| d.id == device) {
+            if !d.default && app.system {
+                continue;
+            }
+            d.apps.push(app);
+        }
+    }
+    devices.sort_by_key(|d| (!d.default, d.name.to_lowercase()));
+    devices
+}
+
+/// A session's stable key in the mixer: its program's stem, `"session:<guid>"` for independent
+/// JDK-Files media playbacks, or empty for the system's own sounds.
+fn session_key(s: &Session) -> String {
+    if s.system {
+        String::new()
+    } else if is_own_media_session(s) {
+        format!("session:{}", guid_hex(&s.grouping))
+    } else {
+        mixer_name(crate::tasklist::process_exe_path(s.pid).as_deref(), s.pid)
+    }
 }
 
 /// A device's own level, as Windows' sound panel shows it.
@@ -408,10 +480,28 @@ fn device_level(dev: &IMMDevice) -> Option<Level> {
     }
 }
 
-/// Every output device that is in use, with the programs that play on it now (and the system's own sounds). Reads only; blocks a
-/// few ms per device.
-pub fn mixer() -> Vec<MixerDevice> {
-    let Some(en) = enumerator() else { return Vec::new() };
+fn build_session_row(device_id: &str, s: &Session) -> Option<(String, MixerApp)> {
+    let level = level_of(s)?;
+    let (exe, package) = if s.system {
+        (None, None)
+    } else {
+        (crate::tasklist::process_exe_path(s.pid), crate::dock::identity::process_aumid(s.pid))
+    };
+    let (key, display, route_guid) = if s.system {
+        (String::new(), String::new(), None)
+    } else if is_own_media_session(s) {
+        let hex = guid_hex(&s.grouping);
+        (format!("session:{hex}"), s.display_name.to_owned(), Some(hex))
+    } else {
+        let stem = mixer_name(exe.as_deref(), s.pid);
+        (stem.to_owned(), stem, None)
+    };
+    let pids = if s.system || s.pid == 0 { Vec::new() } else { vec![s.pid] };
+    Some((device_id.to_owned(), MixerApp { key, name: display, exe, package, system: s.system, pids, route_guid, level }))
+}
+
+fn read_mixer_raw() -> (Vec<MixerDevice>, Vec<(String, MixerApp)>) {
+    let Some(en) = enumerator() else { return (Vec::new(), Vec::new()) };
     // SAFETY: a plain getter; a PC with no output has no default one.
     let default = unsafe { en.GetDefaultAudioEndpoint(eRender, eConsole).ok().and_then(|d| audio::device_id(&d)) };
     let mut devices = Vec::new();
@@ -419,23 +509,42 @@ pub fn mixer() -> Vec<MixerDevice> {
     for (id, dev) in endpoints(&en) {
         let Some(level) = device_level(&dev) else { continue };
         // SAFETY: a plain getter of the device's properties.
-        let name = unsafe { audio::friendly_name(&dev) }.unwrap_or_else(|| id.clone());
+        let name = unsafe { audio::friendly_name(&dev) }.unwrap_or_else(|| id.to_owned());
         for s in device_sessions(&dev, true) {
-            let Some(level) = level_of(&s) else { continue };
-            let (exe, package) = if s.system { (None, None) } else { (crate::tasklist::process_exe_path(s.pid), crate::dock::identity::process_aumid(s.pid)) };
-            let name = if s.system { String::new() } else { mixer_name(exe.as_deref(), s.pid) };
-            sessions.push((id.clone(), MixerApp { name, exe, package, system: s.system, level }));
+            if let Some(row) = build_session_row(&id, &s) {
+                sessions.push(row);
+            }
         }
         devices.push(MixerDevice { default: default.as_deref() == Some(id.as_str()), id, name, level, apps: Vec::new() });
     }
-    mixer_devices(devices, mixer_rows(sessions))
+    (devices, mixer_rows(sessions))
 }
 
-/// What a level in the mixer is asked for: a program's sessions on a device, or the device's own master level.
+/// Every output device that is in use, with the programs that play on it now (and the system's own sounds). Reads only; blocks a
+/// few ms per device.
+pub fn mixer() -> Vec<MixerDevice> {
+    let (devices, rows) = read_mixer_raw();
+    mixer_devices(devices, rows)
+}
+
+/// Every active output peripheral (including idle ones) with all programs and independent
+/// JDK-Files media playbacks currently routed to each peripheral.
+pub fn mixer_all_outputs() -> Vec<MixerDevice> {
+    let (devices, rows) = read_mixer_raw();
+    mixer_devices_all(devices, rows)
+}
+
+/// What a level or mute change in the mixer is asked for.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Target {
-    App { device: String, name: String },
+    App { device: String, key: String },
     Device(String),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WriteOp {
+    Volume(f32),
+    Mute(bool),
 }
 
 /// The device of that id, when it is still there.
@@ -445,53 +554,74 @@ fn device_by_id(en: &IMMDeviceEnumerator, id: &str) -> Option<IMMDevice> {
     unsafe { en.GetDevice(PCWSTR(w.as_ptr())).ok() }
 }
 
-fn apply_mixer_level(target: &Target, volume: f32) {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let volume = volume.clamp(0.0, 1.0);
-    let Some(en) = enumerator() else { return };
-    match target {
-        Target::App { device, name } => {
-            let Some(dev) = device_by_id(&en, device) else { return };
-            for s in device_sessions(&dev, true).iter().filter(|s| session_name(s) == *name) {
-                // SAFETY: plain setters; a session that ended meanwhile refuses, which changes nothing.
-                unsafe {
-                    let _ = s.volume.SetMasterVolume(volume, std::ptr::null());
-                    // (a level above nothing takes the mute off, as turning the wheel up does)
-                    if volume > 0.0 {
-                        let _ = s.volume.SetMute(false, std::ptr::null());
-                    }
+fn apply_session_op(s: &Session, op: WriteOp) {
+    // SAFETY: plain COM setters on an active session owned by caller.
+    unsafe {
+        match op {
+            WriteOp::Volume(v) => {
+                let volume = v.clamp(0.0, 1.0);
+                let _ = s.volume.SetMasterVolume(volume, std::ptr::null());
+                if volume > 0.0 {
+                    let _ = s.volume.SetMute(false, std::ptr::null());
                 }
             }
-        }
-        // (the device's master level, as `sysstatus::audio` sets the default device's: the scalar Windows' own slider shows. The
-        // write carries no context of ours: when the device is the default one, the sound thread hears of it and the island follows)
-        Target::Device(id) => {
-            let Some(dev) = device_by_id(&en, id) else { return };
-            // SAFETY: plain setters of an interface activated here.
-            unsafe {
-                let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) else { return };
-                let _ = ep.SetMasterVolumeLevelScalar(volume, std::ptr::null());
-                if volume > 0.0 {
-                    let _ = ep.SetMute(false, std::ptr::null());
-                }
+            WriteOp::Mute(m) => {
+                let _ = s.volume.SetMute(m, std::ptr::null());
             }
         }
     }
 }
 
-/// Sends a level to the mixer's thread, which applies the NEWEST level asked for each target (a drag asks for one at every pixel).
-fn queue_level(target: Target, volume: f32) {
-    static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<(Target, f32)>> = std::sync::OnceLock::new();
+fn apply_device_op(dev: &IMMDevice, op: WriteOp) {
+    // SAFETY: plain COM setters on an activated `IAudioEndpointVolume`.
+    unsafe {
+        let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) else { return };
+        match op {
+            WriteOp::Volume(v) => {
+                let volume = v.clamp(0.0, 1.0);
+                let _ = ep.SetMasterVolumeLevelScalar(volume, std::ptr::null());
+                if volume > 0.0 {
+                    let _ = ep.SetMute(false, std::ptr::null());
+                }
+            }
+            WriteOp::Mute(m) => {
+                let _ = ep.SetMute(m, std::ptr::null());
+            }
+        }
+    }
+}
+
+fn apply_mixer_op(target: &Target, op: WriteOp) {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(en) = enumerator() else { return };
+    match target {
+        Target::App { device, key } => {
+            let Some(dev) = device_by_id(&en, device) else { return };
+            for s in device_sessions(&dev, true).iter().filter(|s| session_key(s) == *key) {
+                apply_session_op(s, op);
+            }
+        }
+        Target::Device(id) => {
+            if let Some(dev) = device_by_id(&en, id) {
+                apply_device_op(&dev, op);
+            }
+        }
+    }
+}
+
+/// Sends a level or mute change to the mixer's thread, coalescing rapid drags per target.
+fn queue_op(target: Target, op: WriteOp) {
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<(Target, WriteOp)>> = std::sync::OnceLock::new();
     let tx = QUEUE.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<(Target, f32)>();
+        let (tx, rx) = std::sync::mpsc::channel::<(Target, WriteOp)>();
         let spawned = std::thread::Builder::new().name("rf-mixer".into()).spawn(move || {
             while let Ok(first) = rx.recv() {
-                let mut latest: HashMap<Target, f32> = HashMap::from([first]);
-                while let Ok((target, v)) = rx.try_recv() {
-                    latest.insert(target, v);
+                let mut latest: HashMap<Target, WriteOp> = HashMap::from([first]);
+                while let Ok((target, op)) = rx.try_recv() {
+                    latest.insert(target, op);
                 }
-                for (target, v) in latest {
-                    apply_mixer_level(&target, v);
+                for (target, op) in latest {
+                    apply_mixer_op(&target, op);
                 }
             }
         });
@@ -500,18 +630,153 @@ fn queue_level(target: Target, volume: f32) {
         }
         tx
     });
-    let _ = tx.send((target, volume));
+    let _ = tx.send((target, op));
 }
 
-/// The user dragged a program's slider in the mixer: every session of that program on that device (`MixerDevice::id`) gets the
-/// level; its sessions on another device keep theirs. Returns at once (see `queue_level`).
-pub fn set_mixer_level(device: &str, name: &str, volume: f32) {
-    queue_level(Target::App { device: device.to_string(), name: name.to_string() }, volume);
+/// The user dragged a program's slider in the mixer: every session of that key on `device` gets
+/// the level; sessions on another device keep theirs. Returns at once.
+pub fn set_mixer_level(device: &str, key: &str, volume: f32) {
+    queue_op(Target::App { device: device.to_string(), key: key.to_string() }, WriteOp::Volume(volume));
+}
+
+/// Mutes or unmutes a program/session row in the mixer on `device`.
+pub fn set_mixer_muted(device: &str, key: &str, muted: bool) {
+    queue_op(Target::App { device: device.to_string(), key: key.to_string() }, WriteOp::Mute(muted));
 }
 
 /// The user dragged a device's own slider in the mixer: its master level, whether or not it is the default device. Returns at once.
 pub fn set_device_level(device: &str, volume: f32) {
-    queue_level(Target::Device(device.to_string()), volume);
+    queue_op(Target::Device(device.to_string()), WriteOp::Volume(volume));
+}
+
+/// Mutes or unmutes an output peripheral's master endpoint in the mixer.
+pub fn set_device_muted(device: &str, muted: bool) {
+    queue_op(Target::Device(device.to_string()), WriteOp::Mute(muted));
+}
+
+// ------------------------------------------------------------------ per-app audio output routing (IAudioPolicyConfigFactory)
+
+/// `DEVINTERFACE_AUDIO_RENDER` device interface class GUID used by Windows' AudioPolicyConfig.
+const DEVINTERFACE_AUDIO_RENDER: &str = "{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+/// `IAudioPolicyConfigFactoryVariantFor21H2` (Windows 10 21H2 / Windows 11 21H2–25H2+).
+const IID_AUDIO_POLICY_21H2: GUID = GUID::from_u128(0xab3d4648_e242_459f_b02f_541c70306324);
+/// `IAudioPolicyConfigFactoryVariantForDownlevel` (Windows 10 1803–20H2).
+const IID_AUDIO_POLICY_DOWNLEVEL: GUID = GUID::from_u128(0x2a59116d_6c4f_45e0_a74f_707e3fef9258);
+
+type SetPersistedFn = unsafe extern "system" fn(*mut std::ffi::c_void, u32, EDataFlow, ERole, *mut std::ffi::c_void) -> HRESULT;
+#[cfg(test)]
+type GetPersistedFn = unsafe extern "system" fn(*mut std::ffi::c_void, u32, EDataFlow, ERole, *mut *mut std::ffi::c_void) -> HRESULT;
+type ReleaseFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
+
+/// Formats an MMDevice endpoint id (`{0.0.0.00000000}.{...}`) into the WinRT device interface id
+/// expected by `IAudioPolicyConfigFactory::SetPersistedDefaultAudioEndpoint`.
+pub fn policy_endpoint_id(device_id: &str) -> String {
+    let trimmed = device_id.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with(r"\\?\SWD#MMDEVAPI#") {
+        return trimmed.to_string();
+    }
+    format!(r"\\?\SWD#MMDEVAPI#{trimmed}#{DEVINTERFACE_AUDIO_RENDER}")
+}
+
+struct PolicyFactory {
+    raw: *mut std::ffi::c_void,
+}
+
+impl PolicyFactory {
+    fn open() -> Option<Self> {
+        crate::sysstatus::init_mta();
+        let class = HSTRING::from("Windows.Media.Internal.AudioPolicyConfig");
+        // SAFETY: COM MTA is initialized; `RoGetActivationFactory` returns an `IUnknown` factory
+        // which we query against known `IAudioPolicyConfigFactory` IIDs.
+        let unk: windows::core::IUnknown = unsafe { RoGetActivationFactory(&class) }.ok()?;
+        for iid in [IID_AUDIO_POLICY_21H2, IID_AUDIO_POLICY_DOWNLEVEL] {
+            let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hr = unsafe { unk.query(&iid, &mut ptr) };
+            if hr.is_ok() && !ptr.is_null() {
+                return Some(Self { raw: ptr });
+            }
+        }
+        None
+    }
+
+    /// Calls vtable slot 25 (`SetPersistedDefaultAudioEndpoint`) for both `eConsole` and `eMultimedia`.
+    fn set_persisted(&self, pid: u32, endpoint_device_id: &str) -> bool {
+        const _: () = assert!(std::mem::size_of::<HSTRING>() == std::mem::size_of::<*mut std::ffi::c_void>());
+        let formatted = policy_endpoint_id(endpoint_device_id);
+        let hstr = HSTRING::from(formatted);
+        // SAFETY: `HSTRING` is a `#[repr(transparent)]` WinRT `HSTRING` handle (`*mut c_void`, null for empty).
+        // `hstr` stays alive across both calls; slot 25 is `SetPersistedDefaultAudioEndpoint`.
+        unsafe {
+            let raw_hstr: *mut std::ffi::c_void = std::mem::transmute_copy(&hstr);
+            let vtbl = *(self.raw as *const *const *const std::ffi::c_void);
+            let func: SetPersistedFn = std::mem::transmute(*vtbl.add(25));
+            let hr1 = func(self.raw, pid, eRender, eConsole, raw_hstr);
+            let hr2 = func(self.raw, pid, eRender, eMultimedia, raw_hstr);
+            drop(hstr);
+            hr1.is_ok() || hr2.is_ok()
+        }
+    }
+
+    #[cfg(test)]
+    fn get_persisted(&self, pid: u32) -> Option<String> {
+        let mut out: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: slot 26 is `GetPersistedDefaultAudioEndpoint`; `HSTRING` owns the returned handle.
+        unsafe {
+            let vtbl = *(self.raw as *const *const *const std::ffi::c_void);
+            let func: GetPersistedFn = std::mem::transmute(*vtbl.add(26));
+            let hr = func(self.raw, pid, eRender, eConsole, &mut out);
+            if hr.is_err() {
+                return None;
+            }
+            if out.is_null() {
+                return Some(String::new());
+            }
+            let h: HSTRING = std::mem::transmute(out);
+            Some(h.to_string_lossy())
+        }
+    }
+}
+
+impl Drop for PolicyFactory {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: slot 2 of `IUnknown` is `Release`.
+            unsafe {
+                let vtbl = *(self.raw as *const *const *const std::ffi::c_void);
+                let release: ReleaseFn = std::mem::transmute(*vtbl.add(2));
+                release(self.raw);
+            }
+        }
+    }
+}
+
+/// Routes a mixer row (either an independent JDK-Files media playback or an external Windows app)
+/// to `target_device_id` (`IMMDevice::GetId()` string). Runs safely off the UI thread.
+pub fn route_mixer_app(pids: &[u32], route_guid: Option<&str>, target_device_id: &str) -> bool {
+    if let Some(hex) = route_guid.filter(|s| !s.is_empty()) {
+        let dir = std::env::temp_dir().join("jdkfiles-audio-routes");
+        if std::fs::create_dir_all(&dir).is_err() {
+            return false;
+        }
+        return std::fs::write(dir.join(format!("{hex}.route")), target_device_id).is_ok();
+    }
+    if pids.is_empty() {
+        return false;
+    }
+    let Some(policy) = PolicyFactory::open() else {
+        log::warn!("mixer: Windows AudioPolicyConfig factory unavailable on this OS build");
+        return false;
+    };
+    let mut ok = false;
+    for &pid in pids {
+        if pid != 0 && policy.set_persisted(pid, target_device_id) {
+            ok = true;
+        }
+    }
+    ok
 }
 
 #[cfg(test)]
@@ -539,7 +804,69 @@ mod tests {
 
     /// A session as it is read: the device it plays on, the program and its level.
     fn on(device: &str, name: &str, percent: i32, muted: bool) -> (String, MixerApp) {
-        (device.into(), MixerApp { name: name.into(), exe: None, package: None, system: false, level: Level { volume: percent as f32 / 100.0, muted } })
+        (
+            device.into(),
+            MixerApp {
+                key: name.into(),
+                name: name.into(),
+                exe: None,
+                package: None,
+                system: false,
+                pids: Vec::new(),
+                route_guid: None,
+                level: Level { volume: percent as f32 / 100.0, muted },
+            },
+        )
+    }
+
+    #[test]
+    fn independent_jdkfiles_media_sessions_do_not_collapse_into_one_row() {
+        let s1 = (
+            "hp".to_string(),
+            MixerApp {
+                key: "session:aaaa".into(),
+                name: "song1.mp3".into(),
+                exe: None,
+                package: None,
+                system: false,
+                pids: vec![100],
+                route_guid: Some("aaaa".into()),
+                level: Level { volume: 0.7, muted: false },
+            },
+        );
+        let s2 = (
+            "hp".to_string(),
+            MixerApp {
+                key: "session:bbbb".into(),
+                name: "clip2.mp4".into(),
+                exe: None,
+                package: None,
+                system: false,
+                pids: vec![100],
+                route_guid: Some("bbbb".into()),
+                level: Level { volume: 0.3, muted: false },
+            },
+        );
+        let rows = mixer_rows(vec![s1, s2]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].1.name, "clip2.mp4");
+        assert_eq!(rows[1].1.name, "song1.mp3");
+    }
+
+    #[test]
+    fn policy_config_roundtrip_on_this_windows_build() {
+        let Some(policy) = PolicyFactory::open() else {
+            panic!("AudioPolicyConfig factory could not be opened on this Windows build");
+        };
+        let devices = mixer_all_outputs();
+        assert!(!devices.is_empty(), "expected at least one active audio render endpoint");
+        let target = &devices[0].id;
+        let pid = std::process::id();
+        assert!(policy.set_persisted(pid, target), "SetPersistedDefaultAudioEndpoint failed");
+        let read_back = policy.get_persisted(pid).expect("GetPersistedDefaultAudioEndpoint failed");
+        assert!(read_back.to_ascii_lowercase().contains(&target.to_ascii_lowercase()), "got {read_back:?}, expected {target:?}");
+        // Clean up persisted test entry for this test runner PID.
+        assert!(policy.set_persisted(pid, ""));
     }
 
     fn shown(rows: &[(String, MixerApp)]) -> Vec<(&str, &str, i32, bool)> {

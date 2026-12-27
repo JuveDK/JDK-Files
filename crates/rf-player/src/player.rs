@@ -211,8 +211,8 @@ fn map_channels(src: &[f32], from: usize, to: usize) -> Vec<f32> {
 
 fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
     let audio_channels = media.info().audio().map(|a| a.channels as usize);
-    let rate = sink.sample_rate();
-    let out_ch = sink.channels() as usize;
+    let mut rate = sink.sample_rate();
+    let mut out_ch = sink.channels() as usize;
     // Saat çapası: medya zamanı `anchor` iken ses sayacı `anchor_played` ya da duvar saati `anchor_at`.
     let mut anchor = 0.0f64;
     let mut anchor_played = sink.played_frames();
@@ -231,13 +231,23 @@ fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
             sink.set_volume(vol);
             applied_volume = vol;
         }
-        let pos_now = |sink: &dyn AudioSink, anchor_at: Option<Instant>, anchor: f64, anchor_played: u64| -> f64 {
+        let pos_now = |sink: &dyn AudioSink, anchor_at: Option<Instant>, anchor: f64, anchor_played: u64, rate: u32| -> f64 {
             if audio_channels.is_some() {
                 anchor + (Clock::audio(sink).now() - anchor_played as f64 / rate as f64)
             } else {
                 anchor + anchor_at.map_or(0.0, |t| Clock::wall(t).now())
             }
         };
+        if sink.poll_route() {
+            let cur = pos_now(&*sink, anchor_at, anchor, anchor_played, rate);
+            rate = sink.sample_rate();
+            out_ch = sink.channels() as usize;
+            anchor = cur;
+            anchor_played = sink.played_frames();
+            anchor_at = playing.then(Instant::now);
+            pending.clear();
+            next_sample = (cur * rate as f64).round() as i64;
+        }
         if let Some(t) = seek {
             sink.flush();
             pending.clear();
@@ -248,11 +258,11 @@ fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
         }
         if want_play != playing {
             if want_play {
-                anchor = pos_now(&*sink, anchor_at, anchor, anchor_played);
+                anchor = pos_now(&*sink, anchor_at, anchor, anchor_played, rate);
                 anchor_played = sink.played_frames();
                 anchor_at = Some(Instant::now());
             } else {
-                anchor = pos_now(&*sink, anchor_at, anchor, anchor_played);
+                anchor = pos_now(&*sink, anchor_at, anchor, anchor_played, rate);
                 anchor_played = sink.played_frames();
                 anchor_at = None;
             }
@@ -283,7 +293,7 @@ fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
                 }
             }
         }
-        let mut pos = pos_now(&*sink, anchor_at, anchor, anchor_played).max(0.0);
+        let mut pos = pos_now(&*sink, anchor_at, anchor, anchor_played, rate).max(0.0);
         let mut c = lock(&s.ctl);
         if c.seek.is_none() {
             if playing && pos >= s.duration {

@@ -42,6 +42,13 @@ pub const DETAIL_HEAD_H: f32 = 32.0;
 pub const DETAIL_ROW_H: f32 = 30.0;
 /// The rows a detail's card shows without the panel growing for it, when it has that many: see [`sections`].
 pub const DETAIL_USABLE_ROWS: usize = 5;
+/// Maximum height budget (in `DETAIL_ROW_H` rows) the multi-column volume mixer may expand upwards to
+/// before falling back to vertical scroll.
+pub const MIXER_MAX_ROWS: usize = 24;
+/// Logical width of one peripheral column when the mixer displays 2+ output devices side by side.
+pub const MIXER_COL_W: f32 = 304.0;
+/// Logical horizontal gap between peripheral columns in the wide mixer.
+pub const MIXER_COL_GAP: f32 = 10.0;
 /// A press on a radio's button is the state its tile shows for this long, while Windows has not yet said so.
 pub const RADIO_PENDING_MS: u64 = 4_000;
 /// The spring a detail opens out and folds back with: the time the motion is felt to take, and how far it swings past its end
@@ -261,7 +268,8 @@ pub fn layout(s: &Shown) -> Layout {
     let (before, covered, mut after) = if upwards { (Vec::new(), all, tail) } else { (all, tail, Vec::new()) };
     after.push(Section::Bottom);
     let room = covered.iter().map(section_height).sum::<f32>() + GAP * covered.len().saturating_sub(1) as f32;
-    let area = Area { kind, height: room.max(detail_height(rows.min(DETAIL_USABLE_ROWS))), covered, room, upwards };
+    let max_rows = if kind == Detail::Mixer { MIXER_MAX_ROWS } else { DETAIL_USABLE_ROWS };
+    let area = Area { kind, height: room.max(detail_height(rows.min(max_rows))), covered, room, upwards };
     Layout { before, area: Some(area), after }
 }
 
@@ -480,6 +488,28 @@ pub fn swap_width(share: f32, open: f32) -> f32 {
 pub fn mixer_rows(apps: &[usize]) -> usize {
     let sections: usize = apps.iter().map(|a| MIXER_DEVICE_ROWS + a).sum();
     sections.max(1) + 1
+}
+
+/// Logical width of the Control Centre when the mixer is open with `device_count` active output
+/// peripherals side by side, clamped to `max_w` (e.g. 85% of monitor work-area width).
+pub fn mixer_panel_width(device_count: usize, max_w: f32) -> f32 {
+    if device_count <= 1 {
+        return WIDTH;
+    }
+    let cols = device_count.min(3);
+    let wanted = 2.0 * (PAD + DETAIL_PAD) + cols as f32 * MIXER_COL_W + (cols - 1) as f32 * MIXER_COL_GAP;
+    wanted.min(max_w.max(WIDTH)).max(WIDTH)
+}
+
+/// Height budget (in `DETAIL_ROW_H` units) needed to show all apps in the tallest peripheral column
+/// of the side-by-side mixer without scrolling, capped by `max_rows`.
+pub fn mixer_column_rows(apps: &[usize], max_rows: usize) -> usize {
+    if apps.is_empty() {
+        return 2;
+    }
+    let tallest = apps.iter().copied().max().unwrap_or(0);
+    let needed = MIXER_DEVICE_ROWS + tallest.max(1) * 2 + 2;
+    needed.min(max_rows.clamp(DETAIL_USABLE_ROWS, MIXER_MAX_ROWS))
 }
 
 /// The rows a device's section has before its programs': its name, and its own slider.
@@ -1822,7 +1852,7 @@ mod tests {
 
 #[cfg(test)]
 mod mixer_tests {
-    use super::{Detail, detail_rows, mixer_rows, mixer_slot};
+    use super::{Detail, MIXER_MAX_ROWS, Shown, WIDTH, detail_rows, height, mixer_column_rows, mixer_panel_width, mixer_rows, mixer_slot};
 
     /// The mixer opens from the sound card like the lists of devices, and its rows are the devices' sections.
     #[test]
@@ -1833,6 +1863,18 @@ mod mixer_tests {
         assert_eq!(mixer_rows(&[0]), 3, "a device nothing plays on: its name and its own slider");
         assert_eq!(mixer_rows(&[5]), 8);
         assert_eq!(mixer_rows(&[2, 0, 1]), 4 + 2 + 3 + 1, "the heads of the sections are rows too, so the panel scrolls in time");
+    }
+
+    #[test]
+    fn wide_and_tall_mixer_expands_for_peripherals_and_apps() {
+        assert_eq!(mixer_panel_width(1, 1600.0), WIDTH);
+        assert!(mixer_panel_width(2, 1600.0) > 600.0);
+        assert!(mixer_panel_width(3, 1600.0) > mixer_panel_width(2, 1600.0));
+        assert_eq!(mixer_panel_width(3, 700.0), 700.0);
+        assert_eq!(mixer_column_rows(&[4, 2], MIXER_MAX_ROWS), 12);
+        let tall_mixer = Shown { tiles: 2, sound: true, detail: Some((Detail::Mixer, 14)), ..Default::default() };
+        let capped_outputs = Shown { tiles: 2, sound: true, detail: Some((Detail::Outputs, 14)), ..Default::default() };
+        assert!(height(&tall_mixer) > height(&capped_outputs));
     }
 
     #[test]
