@@ -2167,10 +2167,6 @@ pub struct Settings {
     /// (off: the dock's shell hook drops that flight, as since 1.1.6; Discord, 2026-12-10: "app windows lose their transitions").
     /// See `shell/taskbar_hide.rs`.
     pub dock_minimize_flight: bool,
-    /// Global glass-shatter / spiderweb-crackle disintegration animation when closing Windows windows & menus.
-    pub dock_window_shatter: bool,
-    /// Animation style for window/menu close glass disintegration (`"crackle"` = 3x dense intact fissures, `"shatter"` = separated shards).
-    pub dock_window_shatter_style: String,
     /// Sci-Fi HUD Radial Context Menu (360° in open space, automatic inward fan on edges & corners) for JDK-Files.
     pub context_menu_radial: bool,
     /// Maximum number of icons shown in the radial HUD context menu (`6..=36`).
@@ -2763,8 +2759,6 @@ impl Default for Settings {
             shell_taskbar_fully_hidden: false,
             shell_volume_keys: true,
             dock_minimize_flight: false,
-            dock_window_shatter: true,
-            dock_window_shatter_style: "crackle".into(),
             context_menu_radial: true,
             radial_max_icons: 36,
             radial_scale: 100,
@@ -3215,15 +3209,6 @@ impl Settings {
     /// over whatever the file has become meanwhile (see `settings_merge::follow`).
     pub fn follow_file(file: toml::Table) {
         crate::settings_merge::follow(&BASELINE, file);
-    }
-
-    /// Selected glass-disintegration style for closing windows & menus (`Crackle` = 3x intact fissures, `Shatter` = separated shards).
-    pub fn window_shatter_style(&self) -> rf_win::dock::shatter::ShatterStyle {
-        if self.dock_window_shatter_style.eq_ignore_ascii_case("shatter") {
-            rf_win::dock::shatter::ShatterStyle::Shatter
-        } else {
-            rf_win::dock::shatter::ShatterStyle::Crackle
-        }
     }
 
     /// Global middle-mouse trigger mode for the Taskbar Apps Radial HUD menu.

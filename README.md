@@ -73,7 +73,6 @@ Auditado estática y dinámicamente con `app-network-auditor` (**0 telemetrías 
 - **Editor rápido integrado con `F4` (`crates/rf-app/src/quick_editor.rs`)**: edición UTF-8 segura hasta `512 KiB` con guardado atómico para código, scripts y configuración.
 
 ### 6. Fluidez, Interfaz y Optimizaciones del Sistema
-- **Animación de vidrio quebrado (`shatter.rs`, `shatter_mesh.rs`)**: efecto rápido de fisuras/fragmentos (`240 ms`) exclusivo al cerrar ventanas (excluido de menús y HUD radial), con muestreo de color real del fondo y descarte temprano.
 - **Dock ultrasuave**: revelación/ocultado cúbico (`280 ms` / `220 ms`) con posicionamiento atómico de las 3 islas mediante `BeginDeferWindowPos` / `EndDeferWindowPos` (`island::place_batch`) para eliminar saltos visuales.
 - **Panel lateral con alineación vertical 1:1**: cero desplazamiento al pasar del modo contraído (rail) al expandido, con botón rápido de fijado/expansión junto a *Inicio* y rescate de accesos anclados del Explorador.
 - **Recorte inteligente en el centro (`…`)**: medición exacta por ancho real de la columna *Nombre* usando `layout_line` de GPUI (`middle_ellipsis_measured` en `format.rs` / `folder_view.rs`).
@@ -89,16 +88,15 @@ Auditado estática y dinámicamente con `app-network-auditor` (**0 telemetrías 
 |---|---:|---|
 | [crates/rf-app/src/radial_menu.rs](crates/rf-app/src/radial_menu.rs) | 1,640 | Renderizado GPUI del HUD contextual radial + animaciones bidireccionales |
 | [crates/rf-win/src/bin_silicon.rs](crates/rf-win/src/bin_silicon.rs) | 1,515 | Motor autónomo de Papelera en silicio (AVX2 ASM + NT API + SDDL + FIFO) |
-| [crates/rf-win/src/dock/shatter.rs](crates/rf-win/src/dock/shatter.rs) | 1,288 | Overlay DX/GDI de desintegración/fisura rápida al cerrar ventanas (`240 ms`) |
-| [crates/rf-app/src/dock/notif_banner.rs](crates/rf-app/src/dock/notif_banner.rs) | 1,175 | Piscina multi-banner simultánea, tamaño variable, arrastre Alt+clic y sonido WAV |
+| [crates/rf-app/src/dock/notif_banner.rs](crates/rf-app/src/dock/notif_banner.rs) | 1,287 | Piscina multi-banner simultánea, tamaño variable, arrastre Alt+clic y sonido WAV |
 | [crates/rf-app/src/radial_settings_ui.rs](crates/rf-app/src/radial_settings_ui.rs) | 590 | Panel completo de personalización del HUD radial en Configuración |
 | [crates/rf-core/src/radial.rs](crates/rf-core/src/radial.rs) | 438 | Geometría radial pura y modo abanico automático en bordes/esquinas |
 | [crates/rf-win/src/dock/banner_snap.rs](crates/rf-win/src/dock/banner_snap.rs) | 414 | Motor de apilado lateral/perimetral sin solapamiento + imantación a bordes |
 | [crates/rf-win/src/lan_share.rs](crates/rf-win/src/lan_share.rs) | 403 | Servidor HTTP efímero solo LAN + generador QR ISO/IEC 18004 en Rust puro |
 | [crates/rf-win/src/dock/win_start_import.rs](crates/rf-win/src/dock/win_start_import.rs) | 396 | Decodificador nativo read-only de `start2.bin` (CNG AES-256-CBC) + `Start_Layout` |
 | [crates/rf-win/src/toasts/banner.rs](crates/rf-win/src/toasts/banner.rs) | 356 | Helpers Win32 de captura, agrupación de toasts y reproducción WAV |
-| [crates/rf-win/src/dock/shatter_mesh.rs](crates/rf-win/src/dock/shatter_mesh.rs) | 318 | Generación de malla de grietas/fragmentos de vidrio |
 | [crates/rf-win/src/dock/radial_trigger.rs](crates/rf-win/src/dock/radial_trigger.rs) | 264 | Disparador global configurable para el HUD radial |
+| [crates/rf-win/src/dock/game_timer.rs](crates/rf-win/src/dock/game_timer.rs) | 106 | Temporizador del sistema de 1 ms (`timeBeginPeriod(1)`) y detector de juegos en pantalla completa |
 | [crates/rf-win/src/toasts/xml_actions.rs](crates/rf-win/src/toasts/xml_actions.rs) | 189 | Extractor de acciones/protocolos desde XML de notificaciones de Windows |
 | [crates/rf-win/src/bg_remove.rs](crates/rf-win/src/bg_remove.rs) | 180 | Removedor local offline de fondos de imagen (`*_nobg.png`) |
 | [crates/rf-win/src/offline_drives.rs](crates/rf-win/src/offline_drives.rs) | 176 | Inventario buscable de unidades externas/USB desconectadas |

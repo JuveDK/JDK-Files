@@ -190,7 +190,7 @@ fn run_mouse_hook_loop() {
                 let _ = KillTimer(None, HOLD_TIMER_ID);
                 if HOLD_PENDING.swap(false, Ordering::AcqRel)
                     && RadialTriggerMode::from_u8(MODE.load(Ordering::Acquire)) == RadialTriggerMode::Hold
-                    && !super::shatter::is_fullscreen_game_active()
+                    && !super::game_timer::is_fullscreen_game_active()
                 {
                     let x = HOLD_X.load(Ordering::Acquire);
                     let y = HOLD_Y.load(Ordering::Acquire);
@@ -236,7 +236,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             return CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam);
         }
         // Never interfere with fullscreen games (e.g. Dota 2 middle-mouse camera drag).
-        if super::shatter::is_fullscreen_game_active() {
+        if super::game_timer::is_fullscreen_game_active() {
             HOLD_PENDING.store(false, Ordering::Release);
             return CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam);
         }

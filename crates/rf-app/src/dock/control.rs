@@ -146,8 +146,6 @@ pub struct Keys {
     pub own_notifications: bool,
     /// Rustyfiles' floating magnetic notification banners & Windows banner muting.
     pub notif_banners: (bool, bool),
-    /// Global window & menu close glass disintegration `(enabled, style)`.
-    pub window_shatter: (bool, rf_win::dock::shatter::ShatterStyle),
     /// Whether Windows' minimize/restore flight animation stays enabled while the taskbar is hidden.
     pub minimize_flight: bool,
     /// Deterministic fingerprint of all radial HUD appearance, animation, and taskbar trigger settings.
@@ -291,7 +289,6 @@ impl Keys {
             own_calendar: s.dock_own_calendar,
             own_notifications: s.dock_own_notifications,
             notif_banners: (s.dock_notif_banners, s.dock_notif_mute_windows),
-            window_shatter: (s.dock_window_shatter, s.window_shatter_style()),
             minimize_flight: s.dock_minimize_flight,
             radial_sig: radial_signature(s),
             status: [s.dock_status_order.clone(), s.dock_status_hidden.clone()],

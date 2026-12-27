@@ -4,6 +4,24 @@ Registro consolidado de todas las funcionalidades, optimizaciones, endurecimient
 
 ---
 
+## Versión `1.3.1-jdk.3` (2026-12-27)
+
+### Visores Multimedia, Notificaciones, HUD Radial y Limpieza
+- **Visores multimedia multi-instancia e integración con barra de tareas y panel derecho** (`look/mod.rs`, `look/window.rs`, `preview.rs`, `workspace.rs`, `ctx_menu.rs`, `rf-win/src/window.rs`):
+  - Abrir múltiples imágenes/audios/videos desde la vista previa del menú contextual crea ventanas independientes en cascada sin cerrar ni colgar la reproducción activa ni causar `RefCell already borrowed`.
+  - Minimizar visores los envía limpiamente a la barra de tareas/Dock (`WS_EX_APPWINDOW`) y muestra la tarjeta **Visores (N)** en el panel lateral derecho (sin solapamiento de texto) con restauración/cierre en 1 clic.
+  - Doble clic instantáneo con `open_packaged_alone = true` por defecto (sin pantalla blanca en Fotos).
+- **Notificaciones sin duplicados de Windows y popup limpio** (`rf-win/src/toasts/mute.rs`, `notif_banner.rs`, `notif_view.rs`):
+  - Silencio estricto mediante `Microsoft.QuietHoursProfile.AlarmsOnly` serializado + guardián WNF anti-drift (`NtQueryWnfStateData`, ~2 µs) + botón *No molestar* aislado para JDK-Files.
+  - Retirado el botón «Limpiar grupo» del popup flotante (conservado exclusivamente en el historial de notificaciones).
+- **HUD Radial (colores y animaciones reparadas)** (`radial_settings_ui.rs`, `radial_menu.rs`, `dock/control.rs`):
+  - Paleta de **Color del fondo del HUD** renovada con 11 colores visibles y marca `✓`.
+  - Bucle de animación de apertura/cierre inverso corregido en GPUI con `window.on_next_frame` + `cx.notify()`, `strip_square_frame` movido fuera de `cx.defer`, y sincronización en vivo de todos los ajustes `radial_*` y `dock_minimize_flight` hacia el Dock.
+- **Retiro temporal del efecto de fractura de vidrio** (`shatter.rs` y `shatter_mesh.rs` eliminados):
+  - Eliminados el overlay y ajustes de fractura de vidrio por inestabilidad visual; se conserva únicamente el temporizador del sistema de `1 ms` (`timeBeginPeriod(1)`) y el detector de juegos en pantalla completa en `crates/rf-win/src/dock/game_timer.rs` para mantener la fluidez en juegos (p. ej. Dota 2) sin ahorro profundo de CPU/GPU.
+
+---
+
 ## Versión `1.3.1-jdk.2` (2026-12-27)
 
 ### Switches Granulares de Privacidad y Accesos a Internet
