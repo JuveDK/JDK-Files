@@ -1,32 +1,35 @@
-# Privacy policy
+# Política de Privacidad — JDK-Files
 
-rustyfiles has no telemetry, no analytics, no crash reporting and no accounts. It does not collect, store or send any information about
-you, your files or how you use it.
+**JDK-Files** (basado en *RustyFiles*) está diseñado bajo una política estricta de **cero telemetría y cero tráfico en segundo plano**. No recopila, almacena ni envía datos de uso, analíticas, reportes de fallos ni cuentas de usuario.
 
-This program will not transfer any information to other networked systems unless specifically requested by the user or the person
-installing or operating it. The connections it can make are listed here, each with what starts it and how to turn it off.
+---
 
-| Connection | When | What is sent | How to turn it off |
-|---|---|---|---|
-| **Updates** from GitHub (`api.github.com`, `github.com`) | Every two hours, only while Settings › About › "Download updates automatically" is on, and when you press "Check for updates" | An ordinary request for the list of releases, then the download of the new version | Turn "Download updates automatically" off. The Microsoft Store edition asks the Store instead, and the Store installs the update |
-| **Add-on catalogue** from GitHub (`raw.githubusercontent.com`) | When you open Settings › Add-ons, and when you install an add-on | An ordinary request for the catalogue file and the add-on's download | Do not open the Add-ons page |
-| **Weather in the Dock** from Open-Meteo (`api.open-meteo.com`, `geocoding-api.open-meteo.com`) | Only when the experimental Dock is on AND you typed a city, or turned on "Use my location" (both off by default); every 30 minutes | The city you typed, or your position rounded to about a kilometre | Leave the city empty and "Use my location" off |
-| **Web search** in HyperSearch | Only when you pick "Search the web" | Your search text, to the search engine you chose, in your browser | Do not pick a web result |
-| **Ferry** (files to your other computers) | Only when you turn Ferry on (off by default) | Device discovery and the files you send, on your local network only, directly between your devices | Leave Ferry off |
-| **Links** (GitHub, the website, Discord, donations, the speed test's share link) | Only when you click them | Your browser opens the page | Do not click them |
+## Matriz Real de Conexiones de Red
 
-Network folders, FTP servers and phones you open are reached because you opened them, with the credentials you gave Windows or the app.
+| Subsistema | Conexión a Internet | Comportamiento en JDK-Files |
+|---|---|---|
+| **Complementos (*Add-ons*)** | **Sí — solo bajo demanda explícita** | Al abrir **Configuración → Complementos** o instalar un complemento, descarga el manifiesto y el paquete ZIP verificado mediante SHA-256 (`crates/rf-app/src/addons.rs`), y abre el repositorio fuente en el navegador solo si el usuario hace clic. |
+| **Compartir archivo por LAN + QR** | **No (solo LAN local)** | Levanta un servidor HTTP efímero únicamente en la red local (`crates/rf-win/src/lan_share.rs`) mientras el usuario mantiene el diálogo abierto. Nunca contacta servidores externos. |
+| **Auto-actualizaciones (GitHub / Velopack / Store)** | **No — eliminado** | Todas las comprobaciones automáticas y descargas remotas de actualizaciones fueron removidas del código (`installer.rs`, `package.rs`). |
+| **Clima (Open-Meteo)** | **No — eliminado** | Cliente WinHTTP y consultas a Open-Meteo removidos (`weather.rs`, `weather_card.rs`). |
+| **Calendarios remotos (`webcal://`)** | **No — eliminado** | Hilo de descarga periódica eliminado (`cal_feed.rs`). |
+| **Tienda remota de temas** | **No — deshabilitado** | Descarga remota de `themes.json` deshabilitada (`themes_market.rs`). |
+| **Ferry / mDNS / Búsqueda web / Benchmarks `/api/r` / Enlaces externos** | **No — eliminado / bloqueado** | Deshabilitados permanentemente en `rf-nearby`, `quick_search.rs`, `bench_view.rs`, `shell.rs` y `vendor/rf-gpui`. |
 
-## Third parties
+> Las carpetas de red compartidas (SMB), servidores FTP/SFTP o dispositivos locales que el usuario abra manualmente se conectan únicamente por acción directa del usuario con las credenciales proporcionadas al sistema.
 
-When one of the connections above is used, that service's own privacy policy applies:
-[GitHub](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement),
-[Open-Meteo](https://open-meteo.com/en/terms#privacy), and the search engine you chose in Settings.
+---
 
-## Uninstalling
+## Datos Locales
 
-rustyfiles is removed with Windows Settings › Apps › Installed apps › rustyfiles › Uninstall (or `scoop uninstall rustyfiles` for the
-Scoop copy). Your settings stay in `%APPDATA%\rustyfiles` until you delete that folder. Anything rustyfiles changed in
-Windows on your request (default file manager, Open / Save dialogs, the Dock) is given back when you turn it off in Settings.
+Toda la configuración e índices de **JDK-Files** permanecen localmente en tu equipo:
+- Configuración y pines del Dock / Menú Inicio: `%APPDATA%\rustyfiles\` (`settings.toml`, `start-pins.json`, `dock-pins.json`).
+- Complementos instalados e inventario de unidades offline: `%LOCALAPPDATA%\rustyfiles\`.
+- Lectura de `start2.bin` de Windows 11: **estrictamente de solo lectura** (nunca escribe ni altera archivos del sistema de Windows).
 
-Questions: open an issue at https://github.com/gelenmedya/rustyfiles/issues.
+---
+
+## Contacto y Código Fuente
+
+Repositorio oficial del fork: https://github.com/JuveDK/JDK-Files  
+Proyecto base original (licencia MIT): https://github.com/gelenmedya/rustyfiles
