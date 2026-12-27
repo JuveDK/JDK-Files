@@ -74,6 +74,8 @@ pub struct IslandGlass {
     /// Tone override while a capture-excluded frosted backdrop (`Style::Blur`) covers this island (`Some(dark)` locks to the
     /// bar's theme; `None` restores adaptive `backdrop_luma` polling, issue 1065).
     backdrop_dark: Option<bool>,
+    /// Last sampled live RGB backdrop strip behind this island's glass (used by `icon_aura`).
+    last_color: Option<rf_win::glass::BackdropColor>,
 }
 
 /// Settings › Dock: the glass's tone follows what is behind it (`Settings::dock_adaptive_tone`, on by default). Set by the host when
@@ -90,7 +92,7 @@ fn adaptive() -> bool {
 
 impl IslandGlass {
     pub fn new() -> IslandGlass {
-        IslandGlass { hwnd: 0, machine: Machine::default(), tone: Tone::new(true), scale: 1.0, shape: NO_SHAPE, sent_dark: true, sent_radius: rf_win::dock::layout::DEFAULT_RADIUS, attached: false, hidden: false, plain: super::look::plain(), opacity_zero: super::look::opacity() == Some(0), merged: false, effects: GlassEffects::default(), backdrop_dark: None }
+        IslandGlass { hwnd: 0, machine: Machine::default(), tone: Tone::new(true), scale: 1.0, shape: NO_SHAPE, sent_dark: true, sent_radius: rf_win::dock::layout::DEFAULT_RADIUS, attached: false, hidden: false, plain: super::look::plain(), opacity_zero: super::look::opacity() == Some(0), merged: false, effects: GlassEffects::default(), backdrop_dark: None, last_color: None }
     }
 
     /// Puts the glass away (`true`) or back: the engine is told at once, and only when something differs. The remembered shape is
@@ -245,15 +247,32 @@ impl IslandGlass {
         self.tone.settled(now_ms)
     }
 
+    /// Last live RGB backdrop strip sampled behind this island's glass (`None` when solid, hidden, or not yet measured).
+    pub fn backdrop_color(&self) -> Option<rf_win::glass::BackdropColor> {
+        self.last_color
+    }
+
+    fn poll_color(&mut self) -> bool {
+        let next = if self.attached && !self.machine.fallback() && !self.hidden && !self.merged && !self.plain {
+            rf_win::glass::backdrop_color(self.hwnd)
+        } else {
+            None
+        };
+        let changed = super::icon_aura::backdrop_changed(self.last_color, next);
+        self.last_color = next;
+        changed && super::icon_aura::global_enabled()
+    }
+
     /// Looks at how bright the backdrop is (a few times a second, from the host) and moves the foreground and the glass tint if the
     /// page behind went across a line. True when the island has to be drawn again; false and nothing else when nothing changed.
     pub fn poll_tone(&mut self, now_ms: u64) -> bool {
+        let color_changed = self.poll_color();
         if let Some(dark) = self.backdrop_dark {
             let changed = self.tone.set_forced(dark, now_ms);
             if changed {
                 self.send_tint();
             }
-            return changed;
+            return changed || color_changed;
         }
         // (the setting is off: the theme decides, as without glass; issue 388)
         if !adaptive() {
@@ -261,18 +280,18 @@ impl IslandGlass {
             if changed {
                 self.send_tint();
             }
-            return changed;
+            return changed || color_changed;
         }
         // a glass that is put away or merged measures nothing (it has no area): the tone stays as it was until the glass is back
         if self.hidden || self.merged {
-            return false;
+            return color_changed;
         }
         if self.opacity_zero {
             let changed = self.tone.feed(None, now_ms);
             if changed {
                 self.send_tint();
             }
-            return changed;
+            return changed || color_changed;
         }
         // a glass that is not running measures nothing: the system's theme decides, as for the fallback fill
         let luma = if self.attached && !self.machine.fallback() { rf_win::glass::backdrop_luma(self.hwnd) } else { None };
@@ -280,7 +299,7 @@ impl IslandGlass {
         if changed {
             self.send_tint();
         }
-        changed
+        changed || color_changed
     }
 
     /// The engine is told the tint when it differs from the one it has.
@@ -380,6 +399,7 @@ impl IslandGlass {
 
     /// Takes the glass off the window (the capture exclusion goes with it). Safe to call twice, and without glass.
     pub fn release(&mut self) {
+        self.last_color = None;
         if self.attached {
             rf_win::glass::detach(self.hwnd);
             self.attached = false;

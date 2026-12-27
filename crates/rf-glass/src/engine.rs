@@ -888,6 +888,9 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Re
             if let Some(luma) = read.luma {
                 super::set_luma(w.hwnd, luma);
             }
+            if let Some(color) = read.color {
+                super::set_color(w.hwnd, color);
+            }
             w.stale = false;
             (prepared, read.hash)
         }

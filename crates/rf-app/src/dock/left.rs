@@ -632,6 +632,7 @@ impl Render for LeftIsland {
         let mon = self.mon;
         let logo_glass = self.glass.clone();
         let vertical = super::host::vertical(cx);
+        let aura_src = super::icon_aura::AuraSource::of(&self.glass, pal, cx);
         let start_icon_path = cx.try_global::<crate::settings::Settings>().map(|s| s.dock_start_icon.clone()).unwrap_or_default();
         let icon_px = ((plan::LOGO * k * scale_factor * start_button::OVERSHOOT).ceil() as u32).clamp(24, 256);
         self.sync_custom_icon(&start_icon_path, icon_px, cx);
@@ -658,6 +659,7 @@ impl Render for LeftIsland {
         } else {
             start_button::logo(frames, k, scale_factor, pal.mix, crate::seasonal::on_dock(cx)).into_any_element()
         };
+        let logo_el = super::icon_aura::wrap_sized(logo_el, px(plan::LOGO * k), aura_src.color_at(0.08), plan::LOGO * k);
         let logo = div()
             .id("dock-logo")
             .relative()
@@ -722,7 +724,12 @@ impl Render for LeftIsland {
                     })
             })
             .when(!field_hidden, |d| d.cursor_pointer().hover(move |s| s.bg(pressed)).active(move |s| s.bg(plate)))
-            .child(Icon::new(L::Search).size(px(plan::FIELD_ICON * k)).flex_shrink_0().text_color(secondary))
+            .child(super::icon_aura::wrap_sized(
+                Icon::new(L::Search).size(px(plan::FIELD_ICON * k)).flex_shrink_0().text_color(secondary).into_any_element(),
+                px(plan::FIELD_ICON * k),
+                aura_src.color_at(0.28),
+                plan::FIELD_ICON * k,
+            ))
             // what is being typed in the panel above is shown here too; the panel's own field takes the keys (this window is never
             // activated, so it cannot)
             .when(!button, |d| {
@@ -782,7 +789,12 @@ impl Render for LeftIsland {
                             cx.defer(move |cx| super::panel::start_field_context_menu(pos, cx));
                         })
                 })
-                .child(Icon::new(picture_icon(plan::weather_picture(o.code, o.is_day))).size(px(plan::WEATHER_ICON * k)).flex_shrink_0().text_color(pal.text().hsla()))
+                .child(super::icon_aura::wrap_sized(
+                    Icon::new(picture_icon(plan::weather_picture(o.code, o.is_day))).size(px(plan::WEATHER_ICON * k)).flex_shrink_0().text_color(pal.text().hsla()).into_any_element(),
+                    px(plan::WEATHER_ICON * k),
+                    aura_src.color_at(0.60),
+                    plan::WEATHER_ICON * k,
+                ))
                 .child(text)
         });
 
@@ -798,6 +810,7 @@ impl Render for LeftIsland {
                 // (the Start panel's field stops before the launchers, so they keep their place and take clicks while it is open:
                 // only the weather fades into the room the field takes)
                 let mut row = h_flex().when(!vertical, |d| d.ml(px(PIN_START_GAP * k))).when(vertical, |d| d.flex_col().mt(px(PIN_START_GAP * k))).gap(px(PIN_GAP * k)).items_center();
+                let pin_count = pins.len().max(1) as f32;
                 for (i, (app, picture)) in pins.into_iter().enumerate() {
                     let glass = Rc::clone(&self.glass);
                     let tip_glass = Rc::clone(&self.glass);
@@ -808,8 +821,9 @@ impl Render for LeftIsland {
                     let (running, in_front) = (app.running(), app.active);
                     let (dw, dh) = super::look::running_dot_size(in_front);
                     let dot = pal.running_dot(in_front).hsla();
+                    let pin_aura = aura_src.color_at(0.72 + 0.24 * ((i as f32 + 0.5) / pin_count));
                     let face: AnyElement = match picture {
-                        Some(im) => gpui_kit::img(im).size(px(24. * k)).into_any_element(),
+                        Some(im) => super::icon_aura::wrap_sized(gpui_kit::img(im).size(px(24. * k)).into_any_element(), px(24. * k), pin_aura, 24.0 * k),
                         None => text_14(div(), k).child(plan::initial(&app.name)).into_any_element(),
                     };
                     row = row.child(

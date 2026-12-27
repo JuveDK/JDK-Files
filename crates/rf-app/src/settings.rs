@@ -1971,6 +1971,9 @@ pub struct Settings {
     /// A soft shadow under the dock's and the tray's icons while the glass is light, so a white or light grey icon still shows (off;
     /// `rf_win::dock::icon_shadow`).
     pub dock_icon_shadow: bool,
+    /// A soft semi-transparent complementary-colour aura around every taskbar icon, computed from the live backdrop colour behind the
+    /// semi-transparent glass so icons always stand out regardless of wallpaper or window colour (on by default; `dock::icon_aura`).
+    pub dock_icon_aura: bool,
     /// The Dock without its motions and on a solid fill: less work while a game keeps the graphics card busy (issue 133).
     pub dock_performance: bool,
     /// A thin "Show desktop" strip at the right end of the primary monitor's right island, after the bell, as on Windows' taskbar (off;
@@ -2685,6 +2688,7 @@ impl Default for Settings {
             dock_opacity: None,
             dock_adaptive_tone: true,
             dock_icon_shadow: false,
+            dock_icon_aura: true,
             dock_performance: false,
             dock_show_desktop: false,
             dock_hypertask: false,
@@ -4623,6 +4627,15 @@ dock_own_notifications = 3
         let on = Settings { dock_icon_shadow: true, ..Default::default() };
         assert!(Settings::parse_lenient(&toml::to_string_pretty(&on).unwrap()).unwrap().dock_icon_shadow);
         assert!(!Settings::parse_lenient("dock_icon_shadow = \"yes\"\n").unwrap().dock_icon_shadow, "a wrong value falls back to off");
+    }
+
+    #[test]
+    fn the_icon_aura_is_on_by_default() {
+        assert!(Settings::default().dock_icon_aura);
+        assert!(Settings::parse_lenient("theme = \"dark\"\n").unwrap().dock_icon_aura);
+        let off = Settings { dock_icon_aura: false, ..Default::default() };
+        assert!(!Settings::parse_lenient(&toml::to_string_pretty(&off).unwrap()).unwrap().dock_icon_aura);
+        assert!(Settings::parse_lenient("dock_icon_aura = \"no\"\n").unwrap().dock_icon_aura);
     }
 
     #[test]

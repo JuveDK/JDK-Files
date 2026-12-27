@@ -1270,7 +1270,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[core::prelude::v1::test]
     fn variable_banner_size_expands_for_long_titles_emojis_and_multiline_bodies() {
         let short = measure_banner_size(&banner_with("Hola", "Mensaje breve"), 1040.0);
         let long_caps = measure_banner_size(

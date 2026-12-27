@@ -241,6 +241,8 @@ pub struct Keys {
     pub cursor_blur: (bool, u8, u8, u8, bool, bool),
     /// The shadow under the icons: read when the islands are drawn.
     pub icon_shadow: bool,
+    /// Complementary-colour contrast aura around every dock icon: read when the islands are drawn.
+    pub icon_aura: bool,
     /// The task buttons' title size: read when the middle island is drawn.
     pub window_title_size: u8,
     /// The Dock's text colour: the islands are drawn again with it.
@@ -345,6 +347,7 @@ impl Keys {
             desktop_live_wallpaper: s.desktop_live_wallpaper,
             cursor_blur: (s.cursor_blur, s.cursor_blur_opacity, s.cursor_blur_length, s.cursor_blur_speed, s.cursor_blur_hide, s.cursor_shake),
             icon_shadow: s.dock_icon_shadow,
+            icon_aura: s.dock_icon_aura,
             window_title_size: s.dock_window_title_size,
         }
     }

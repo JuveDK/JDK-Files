@@ -3534,6 +3534,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Dock'taki Başlat düğmesi için özel bir resim seçin (PNG, SVG, ICO, JPG, WebP). Varsayılan 4 kareli logoya dönmek için sıfırlayın.", "Choose a custom image for the Dock's Start button (PNG, SVG, ICO, JPG, WebP). Reset to return to the default 4-square logo."),
     ("Açık camda simgelerin altında gölge", "Shadow under icons on light glass"),
     ("Dock'un camı açık renge döndüğünde beyaz ve açık gri simgeler görünür kalır.", "White and light grey icons stay visible when the Dock's glass turns light."),
+    ("Aura de contraste alrededor de los iconos", "Contrast aura around taskbar icons"),
+    ("Añade un halo suave semitransparente con colores contrarios al fondo actual detrás de todos los iconos de la barra de tareas para que siempre se distingan.", "Adds a soft semi-transparent glow in opposite colours to the live backdrop behind every taskbar icon so icons always stand out."),
     // Hide system tray icon (issue 2504): English in both places (Turkish left for the maintainer)
     ("Hide system tray icon", "Hide system tray icon"),
     ("Keep running in the background without showing an icon in the notification area", "Keep running in the background without showing an icon in the notification area"),

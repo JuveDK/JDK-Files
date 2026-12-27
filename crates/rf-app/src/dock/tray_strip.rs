@@ -616,17 +616,19 @@ fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
 
 /// An icon's picture at `size` logical px: its bitmap, or its first letter on a plain square until (or if) it has one.
 /// `shadow` is how opaque the shadow under the picture is (`icon_shadow::opacity`), `None` for none.
-fn picture_of(st: &TrayState, i: usize, size: f32, scale: f32, pal: Palette, shadow: Option<f32>) -> AnyElement {
+fn picture_of(st: &TrayState, i: usize, size: f32, scale: f32, pal: Palette, shadow: Option<f32>, aura: Option<Hsla>) -> AnyElement {
     let Some(icon) = st.icons().get(i) else { return div().size(px(size)).into_any_element() };
     if let Some((_, img, under)) = st.images.get(&icon.key) {
         // (at its own pixels when they are close to the place: sharp, not scaled to a blur; `ts::picture_size`)
         let own = img.size(0).width.0.max(0) as u32;
-        let side = px(ts::picture_size(size, own, scale));
+        let side_f = ts::picture_size(size, own, scale);
+        let side = px(side_f);
         let picture = gpui_kit::img(img.clone()).size(side);
-        return match under.clone().zip(shadow) {
+        let base = match under.clone().zip(shadow) {
             Some((s, o)) => div().relative().size(side).child(super::icon_shadow::layer(s, o)).child(picture).into_any_element(),
             None => picture.into_any_element(),
         };
+        return super::icon_aura::wrap_sized(base, side, aura, side_f);
     }
     div()
         .size(px(size))
@@ -659,7 +661,7 @@ pub fn wire(cell: Stateful<Div>, src: Source) -> Stateful<Div> {
 
 /// The strip for the right island: the cells, the chevron (when the overflow panel holds something) and the thin separator after them.
 /// `None` when there is nothing to show (no source, the host off, no icon): the island is then what it was without a strip.
-pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
+pub fn strip_element(pal: Palette, aura: &super::icon_aura::AuraSource, cx: &App) -> Option<AnyElement> {
     let st = cx.try_global::<TrayState>()?;
     if st.snap.is_none() || (st.lay.visible.is_empty() && !st.lay.chevron) {
         return None;
@@ -683,6 +685,7 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
         let hot = dragging.is_none() && st.hover == Some(Source::Strip(j));
         let on_cursor = st.kb.as_ref().is_some_and(|k| k.cursor == j);
         let [bx, by, bw, bh] = ts::cell_box(j);
+        let tray_aura = aura.color_at(0.05 + 0.35 * ((j as f32 + 0.5) / n.max(1) as f32));
         let cell = div()
             .id(("tray-cell", j))
             .absolute()
@@ -698,7 +701,7 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
             .when(hot, |d| d.bg(hover_bg))
             .when(pressed == Some(Source::Strip(j)), |d| d.bg(press_bg))
             .when(dragging == Some(key), |d| d.opacity(0.35))
-            .child(picture_of(st, i, ts::ICON * k, host::monitor_work(cx).map_or(1.0, |(s, _)| s), pal, shadow));
+            .child(picture_of(st, i, ts::ICON * k, host::monitor_work(cx).map_or(1.0, |(s, _)| s), pal, shadow, tray_aura));
         row = row.child(wire(cell, Source::Strip(j)));
     }
     // where a dragged icon would land
@@ -715,26 +718,8 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
         let _ = bw;
         row = row.child(div().absolute().when(!vertical, |d| d.left(px(bx * k - 1.0)).top(px((by + 2.) * k)).w(px(2.)).h(px((bh - 4.) * k))).when(vertical, |d| d.top(px(bx * k - 1.0)).left(px((by + 2.) * k)).h(px(2.)).w(px((bh - 4.) * k))).rounded_full().bg(ring));
     }
-    // (the chevron stands only while the overflow panel holds something: with every icon on the strip there is nothing behind it)
     if st.lay.chevron {
-        let chevron_hot = (dragging.is_none() && st.hover == Some(Source::Chevron)) || target == Some(DropTarget::Chevron);
-        let chevron_cursor = st.kb.as_ref().is_some_and(|k| k.cursor == n);
-        let chevron = div()
-            .id("tray-chevron")
-            .absolute()
-            .when(!vertical, |d| d.left(px(ts::chevron_x(n) * k)).top(px((ts::strip_h() - ts::CELL) / 2.0 * k)).w(px(ts::CHEVRON_W * k)).h(px(ts::CELL * k)))
-            .when(vertical, |d| d.top(px(ts::chevron_x(n) * k)).left(px((ts::strip_h() - ts::CELL) / 2.0 * k)).h(px(ts::CHEVRON_W * k)).w(px(ts::CELL * k)))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6. * k))
-            .border_2()
-            .border_color(if chevron_cursor { ring } else { transparent_black() })
-            .cursor_pointer()
-            .when(chevron_hot, |d| d.bg(if target == Some(DropTarget::Chevron) { drop_bg } else { hover_bg }))
-            .when(pressed == Some(Source::Chevron), |d| d.bg(press_bg))
-            .child(Icon::new(L::ChevronUp).size(px(14. * k)).text_color(pal.text_secondary().hsla()));
-        row = row.child(wire(chevron, Source::Chevron));
+        row = row.child(chevron_element(st, n, vertical, k, ring, hover_bg, drop_bg, press_bg, pressed, dragging, target, pal, aura.color_at(0.40)));
     }
     Some(
         div()
@@ -746,6 +731,48 @@ pub fn strip_element(pal: Palette, cx: &App) -> Option<AnyElement> {
             .child(div().when(!vertical, |d| d.mx(px(ts::SEP_GAP * k)).w(px(ts::SEP_W * k)).h(px(super::plan::RIGHT_SEP_HEIGHT * k))).when(vertical, |d| d.my(px(ts::SEP_GAP * k)).h(px(ts::SEP_W * k)).w(px(super::plan::RIGHT_SEP_HEIGHT * k))).bg(pal.separator().hsla()))
             .into_any_element(),
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chevron_element(
+    st: &TrayState,
+    n: usize,
+    vertical: bool,
+    k: f32,
+    ring: Hsla,
+    hover_bg: Hsla,
+    drop_bg: Hsla,
+    press_bg: Hsla,
+    pressed: Option<Source>,
+    dragging: Option<IconKey>,
+    target: Option<DropTarget>,
+    pal: Palette,
+    aura: Option<Hsla>,
+) -> Stateful<Div> {
+    let chevron_hot = (dragging.is_none() && st.hover == Some(Source::Chevron)) || target == Some(DropTarget::Chevron);
+    let chevron_cursor = st.kb.as_ref().is_some_and(|kb| kb.cursor == n);
+    let glyph = 14.0 * k;
+    let chevron = div()
+        .id("tray-chevron")
+        .absolute()
+        .when(!vertical, |d| d.left(px(ts::chevron_x(n) * k)).top(px((ts::strip_h() - ts::CELL) / 2.0 * k)).w(px(ts::CHEVRON_W * k)).h(px(ts::CELL * k)))
+        .when(vertical, |d| d.top(px(ts::chevron_x(n) * k)).left(px((ts::strip_h() - ts::CELL) / 2.0 * k)).h(px(ts::CHEVRON_W * k)).w(px(ts::CELL * k)))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6. * k))
+        .border_2()
+        .border_color(if chevron_cursor { ring } else { transparent_black() })
+        .cursor_pointer()
+        .when(chevron_hot, |d| d.bg(if target == Some(DropTarget::Chevron) { drop_bg } else { hover_bg }))
+        .when(pressed == Some(Source::Chevron), |d| d.bg(press_bg))
+        .child(super::icon_aura::wrap_sized(
+            Icon::new(L::ChevronUp).size(px(glyph)).text_color(pal.text_secondary().hsla()).into_any_element(),
+            px(glyph),
+            aura,
+            glyph,
+        ));
+    wire(chevron, Source::Chevron)
 }
 
 // ---------------------------------------------------------------- what the overflow panel needs
@@ -810,8 +837,9 @@ pub fn overflow_size(cx: &App) -> (f32, f32) {
 
 /// The picture of the overflow panel's cell `k`.
 pub fn overflow_picture(k: usize, size: f32, pal: Palette, cx: &App) -> AnyElement {
+    let aura = super::icon_aura::is_enabled(cx).then(|| super::icon_aura::compute_aura(None, pal, false, super::look::opacity()));
     match cx.try_global::<TrayState>().and_then(|st| st.lay.overflow.get(k).map(|&i| (st, i))) {
-        Some((st, i)) => picture_of(st, i, size, host::monitor_work(cx).map_or(1.0, |(s, _)| s), pal, super::icon_shadow::opacity(pal, cx)),
+        Some((st, i)) => picture_of(st, i, size, host::monitor_work(cx).map_or(1.0, |(s, _)| s), pal, super::icon_shadow::opacity(pal, cx), aura),
         None => div().size(px(size)).into_any_element(),
     }
 }

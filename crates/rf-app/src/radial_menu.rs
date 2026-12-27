@@ -1697,7 +1697,7 @@ fn _shape_is_fan(shape: RadialShape) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
+    #[core::prelude::v1::test]
     fn ring_lock_rotates_in_alternating_directions_and_reverses_on_close() {
         let open_start_r0 = ring_motion(RadialAnim::RingLock, 0, 3, 0.0, false);
         let open_start_r1 = ring_motion(RadialAnim::RingLock, 1, 3, 0.0, false);
@@ -1718,7 +1718,7 @@ mod tests {
         assert!(close_end.alpha <= 1e-4 && close_end.angle_offset > 0.5);
     }
 
-    #[test]
+    #[core::prelude::v1::test]
     fn hex_parser_and_action_filter_work_across_languages() {
         assert!(parse_hex_hsla("#38BDF8").is_some());
         assert!(parse_hex_hsla("").is_none());
@@ -1733,7 +1733,7 @@ mod tests {
         assert!(!is_action_hidden("Propiedades", &hidden));
     }
 
-    #[test]
+    #[core::prelude::v1::test]
     fn radial_icons_respect_custom_color_and_explorer_defaults() {
         let p = Palette::dark();
         let folder_proj = radial_icon_color(&RadialIcon::Lucide(L::Folder), RadialIconStyle::ProjectColors, &p, None, true, false);

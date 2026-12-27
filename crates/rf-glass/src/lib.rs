@@ -73,6 +73,7 @@ mod geom;
 mod gpu;
 mod lens;
 mod luma;
+pub use luma::{BackdropColor, COLOR_BUCKETS};
 mod rest;
 mod retry;
 mod reveal;
@@ -403,6 +404,8 @@ static STATES: LazyLock<Mutex<HashMap<isize, GlassState>>> = LazyLock::new(|| Mu
 /// The mean brightness (0 to 1) of the backdrop under each window's glass, as of its last draw that looked at the backdrop. Written by
 /// the engine thread from the bytes the loop guard reads back anyway; read by the app through [`backdrop_luma`].
 static LUMAS: LazyLock<Mutex<HashMap<isize, f32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Mean RGB colour and 16-bucket strip behind each window's glass, written alongside [`LUMAS`] at zero extra GPU cost.
+static COLORS: LazyLock<Mutex<HashMap<isize, BackdropColor>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Per-window count of presented swap-chain frames, incremented after each Present so callers can synchronize handoffs with a real frame.
 static PRESENT_SEQS: Mutex<BTreeMap<isize, u64>> = Mutex::new(BTreeMap::new());
 /// A window's own cap on the width of the glass's rim band (CSS px), for a small panel that wants a thin edge. Set by the app before
@@ -461,6 +464,10 @@ pub(crate) fn rim_cap(hwnd: isize) -> Option<f32> {
 
 fn lumas() -> std::sync::MutexGuard<'static, HashMap<isize, f32>> {
     LUMAS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn colors() -> std::sync::MutexGuard<'static, HashMap<isize, BackdropColor>> {
+    COLORS.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 fn present_seqs() -> std::sync::MutexGuard<'static, BTreeMap<isize, u64>> {
@@ -606,6 +613,7 @@ pub(crate) fn set_state(hwnd: isize, st: GlassState) {
 pub(crate) fn forget(hwnd: isize) {
     states().remove(&hwnd);
     lumas().remove(&hwnd);
+    colors().remove(&hwnd);
     present_seqs().remove(&hwnd);
     forget_lenses(hwnd);
 }
@@ -616,6 +624,18 @@ pub(crate) fn set_luma(hwnd: isize, luma: f32) {
     if states().contains_key(&hwnd) {
         lumas().insert(hwnd, luma);
     }
+}
+
+/// Engine side: mean RGB and local colour strip behind this window's glass.
+pub(crate) fn set_color(hwnd: isize, color: BackdropColor) {
+    if states().contains_key(&hwnd) {
+        colors().insert(hwnd, color);
+    }
+}
+
+/// Mean RGB colour and local 16-bucket colour strip behind `hwnd`'s glass, sampled from the loop guard's readback at zero extra GPU cost.
+pub fn backdrop_color(hwnd: isize) -> Option<BackdropColor> {
+    colors().get(&hwnd).copied()
 }
 
 /// How bright the backdrop under the window's glass is: the mean of what is behind the glass itself (not its padding; for a glass that is
@@ -644,6 +664,7 @@ pub(crate) fn fail(hwnd: isize, why: &str) {
     };
     forget_lenses(hwnd);
     lumas().remove(&hwnd);
+    colors().remove(&hwnd);
     crossproc::mark(hwnd, false);
     if present {
         let _ = set_affinity(hwnd, false);
@@ -698,6 +719,7 @@ pub fn attach_with(hwnd: isize, opts: GlassOptions) -> bool {
     let first = !any_active();
     forget_lenses(hwnd);
     lumas().remove(&hwnd);
+    colors().remove(&hwnd);
     present_seqs().remove(&hwnd);
     states().insert(hwnd, GlassState::Starting);
     // the other processes of ours find this window by the mark and leave it out of their pictures when it is above one of theirs
@@ -743,6 +765,7 @@ pub fn set_effects(hwnd: isize, effects: GlassEffects) {
 pub fn detach(hwnd: isize) {
     let had = states().remove(&hwnd).is_some();
     lumas().remove(&hwnd);
+    colors().remove(&hwnd);
     present_seqs().remove(&hwnd);
     crossproc::mark(hwnd, false);
     set_rim_cap(hwnd, None);

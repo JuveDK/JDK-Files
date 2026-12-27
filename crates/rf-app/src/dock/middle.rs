@@ -1874,6 +1874,8 @@ impl Render for MiddleIsland {
         let mut held_cell: Option<AnyElement> = None;
         let drop_fill = pal.hover_fill().hsla();
         let shadow_o = super::icon_shadow::opacity(pal, cx);
+        let aura_src = super::icon_aura::AuraSource::of(&self.glass, pal, cx);
+        let (aura_x0, aura_span) = (pic.glass[0], pic.glass[2].max(1.0));
         for (ix, item) in self.items.iter().enumerate() {
             let Draw { x, w, held, dx, grow, up, opacity, mark, failed } = draws[ix];
             // (an app's or a place's picture on whole device pixels: `plan::whole_pixels`)
@@ -1901,9 +1903,10 @@ impl Render for MiddleIsland {
                     let show_title = running && w >= plan::TASK_TITLE_MIN_W;
                     let icon_side = if show_title { plan::TASK_ICON } else { plan::TASK_PIN_ICON };
                     let drawn_px = icon_side * scale;
+                    let aura = aura_src.color_at((x + w * 0.5 - aura_x0) / aura_span);
                     let shown = self.icon_srcs.get(ix).and_then(|k| k.as_ref()).and_then(|(key, _)| self.levels.get(key).map(|l| l.pick(drawn_px).clone()).or_else(|| self.icons.get(key)));
                     let picture: AnyElement = match shown {
-                        Some(img) => gpui_kit::img(img).size_full().into_any_element(),
+                        Some(img) => super::icon_aura::wrap_full(gpui_kit::img(img).size_full().into_any_element(), aura, icon_side * k),
                         None => div()
                             .size_full()
                             .rounded(u(icon_side * 0.22))
@@ -2054,12 +2057,16 @@ impl Render for MiddleIsland {
                     let drawn_px = w * scale;
                     let shown = self.icon_srcs.get(ix).and_then(|k| k.as_ref()).and_then(|(key, _)| self.levels.get(key).map(|l| l.pick(drawn_px).clone()).or_else(|| self.icons.get(key)));
                     // (the icon's own shadow layer, under it: only on the dock's own sets, and only while the glass is light)
+                    let aura = aura_src.color_at((x + w * 0.5 - aura_x0) / aura_span);
                     let under = shadow_o.zip(self.icon_srcs.get(ix).and_then(|k| k.as_ref())).and_then(|(o, (key, _))| Some((self.levels.get(key)?.shadow(drawn_px)?, o)));
                     let picture: AnyElement = match shown {
-                        Some(img) => match under {
-                            Some((s, o)) => div().relative().size_full().child(super::icon_shadow::layer(s, o)).child(gpui_kit::img(img).size_full()).into_any_element(),
-                            None => gpui_kit::img(img).size_full().into_any_element(),
-                        },
+                        Some(img) => {
+                            let base: AnyElement = match under {
+                                Some((s, o)) => div().relative().size_full().child(super::icon_shadow::layer(s, o)).child(gpui_kit::img(img).size_full()).into_any_element(),
+                                None => gpui_kit::img(img).size_full().into_any_element(),
+                            };
+                            super::icon_aura::wrap_full(base, aura, w * k)
+                        }
                         None => div()
                             .size_full()
                             .rounded(u(w * 0.24))

@@ -802,14 +802,18 @@ impl Region {
         // the glass's own texels, from the rows already in the cache: the block ends where the last row we need ends
         let rect = luma::glass_texels(l, self.pad, glass, lw, lh);
         let pitch = m.RowPitch as usize;
-        let luma = if rect.2 > rect.0 && rect.3 > rect.1 {
+        let sample = if rect.2 > rect.0 && rect.3 > rect.1 {
             let len = pitch * (rect.3 as usize - 1) + rect.2 as usize * 4;
-            luma::mean_luma(std::slice::from_raw_parts(m.pData as *const u8, len), pitch, rect)
+            luma::mean_luma_and_color(std::slice::from_raw_parts(m.pData as *const u8, len), pitch, rect)
         } else {
             None
         };
+        let (luma, color) = match sample {
+            Some((l, c)) => (Some(l), Some(c)),
+            None => (None, None),
+        };
         g.ctx.Unmap(&self.staging, 0);
-        Ok(Readback { hash: h, luma })
+        Ok(Readback { hash: h, luma, color })
     }
 
     /// The fingerprint alone (what the loop guard compares).
@@ -826,6 +830,8 @@ pub(super) struct Readback {
     pub hash: u64,
     /// The mean brightness (0 to 1) of the backdrop under the glass; `None` when the glass has no texel to read.
     pub luma: Option<f32>,
+    /// The mean RGB colour and local strip under the glass; `None` when the glass has no texel to read.
+    pub color: Option<luma::BackdropColor>,
 }
 
 /// The texels of pyramid level `level` (of `size` texels) the loop guard hashes for a glass at `glass` (x, y, w, h in window px, the

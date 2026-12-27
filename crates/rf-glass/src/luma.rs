@@ -54,25 +54,125 @@ pub(super) fn texel_luma(v: u32) -> f32 {
     (2126 * r + 7152 * g + 722 * b) as f32 / (10_000.0 * 1023.0)
 }
 
-/// The mean brightness of the texels `rect` (`x0, y0, x1, y1`, end exclusive) of a block of `R10G10B10A2` texels whose rows are `pitch`
-/// bytes apart. `None` when the rectangle is empty or reaches beyond `bytes`.
-pub(super) fn mean_luma(bytes: &[u8], pitch: usize, rect: (u32, u32, u32, u32)) -> Option<f32> {
+/// Number of evenly-spaced local backdrop colour buckets sampled along the glass's major axis.
+pub const COLOR_BUCKETS: usize = 16;
+
+/// Mean RGB colour (0..=1, gamma-encoded sRGB as held in the pyramid) behind one glass, plus a
+/// 16-bucket strip along the glass's major axis so each icon along a wide dock island can sample
+/// the exact local backdrop behind it at zero extra GPU cost.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BackdropColor {
+    pub mean: [f32; 3],
+    pub buckets: [[f32; 3]; COLOR_BUCKETS],
+    pub vertical: bool,
+}
+
+impl BackdropColor {
+    /// Smoothly samples the local backdrop RGB at normalised position `t` (`0.0..=1.0`) along the
+    /// glass's major axis, linearly interpolating between adjacent buckets.
+    pub fn sample_at(&self, t: f32) -> [f32; 3] {
+        let clamped = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.5 };
+        let scaled = clamped * (COLOR_BUCKETS - 1) as f32;
+        let i0 = (scaled.floor() as usize).min(COLOR_BUCKETS - 1);
+        let i1 = (i0 + 1).min(COLOR_BUCKETS - 1);
+        let frac = scaled - i0 as f32;
+        let a = self.buckets[i0];
+        let b = self.buckets[i1];
+        [
+            a[0] + (b[0] - a[0]) * frac,
+            a[1] + (b[1] - a[1]) * frac,
+            a[2] + (b[2] - a[2]) * frac,
+        ]
+    }
+}
+
+/// The mean brightness and local RGB colour strip of the texels `rect` (`x0, y0, x1, y1`, end
+/// exclusive) of a block of `R10G10B10A2` texels whose rows are `pitch` bytes apart.
+pub(super) fn mean_luma_and_color(
+    bytes: &[u8],
+    pitch: usize,
+    rect: (u32, u32, u32, u32),
+) -> Option<(f32, BackdropColor)> {
     let (x0, y0, x1, y1) = (rect.0 as usize, rect.1 as usize, rect.2 as usize, rect.3 as usize);
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
-    let mut sum = 0u64;
+    let w = x1 - x0;
+    let h = y1 - y0;
+    let vertical = h > w;
+    let axis_len = if vertical { h } else { w };
+    let mut sum_luma = 0u64;
+    let mut total_rgb = [0u64; 3];
+    let mut bucket_rgb = [[0u64; 3]; COLOR_BUCKETS];
+    let mut bucket_n = [0u64; COLOR_BUCKETS];
     for y in y0..y1 {
         let from = y * pitch + x0 * 4;
-        let row = bytes.get(from..from + (x1 - x0) * 4)?;
-        for px in row.as_chunks::<4>().0 {
+        let row = bytes.get(from..from + w * 4)?;
+        let y_bucket = ((y - y0) * COLOR_BUCKETS / axis_len).min(COLOR_BUCKETS - 1);
+        for (dx, px) in row.as_chunks::<4>().0.iter().enumerate() {
             let v = u32::from_le_bytes(*px);
-            let (r, g, b) = ((v & 0x3ff) as u64, ((v >> 10) & 0x3ff) as u64, ((v >> 20) & 0x3ff) as u64);
-            sum += 2126 * r + 7152 * g + 722 * b;
+            let r = (v & 0x3ff) as u64;
+            let g = ((v >> 10) & 0x3ff) as u64;
+            let b = ((v >> 20) & 0x3ff) as u64;
+            sum_luma += 2126 * r + 7152 * g + 722 * b;
+            total_rgb[0] += r;
+            total_rgb[1] += g;
+            total_rgb[2] += b;
+            let bi = if vertical { y_bucket } else { (dx * COLOR_BUCKETS / axis_len).min(COLOR_BUCKETS - 1) };
+            bucket_rgb[bi][0] += r;
+            bucket_rgb[bi][1] += g;
+            bucket_rgb[bi][2] += b;
+            bucket_n[bi] += 1;
         }
     }
-    let n = ((x1 - x0) * (y1 - y0)) as f64;
-    Some((sum as f64 / (n * 10_000.0 * 1023.0)) as f32)
+    let n = (w * h) as f64;
+    let luma = (sum_luma as f64 / (n * 10_000.0 * 1023.0)) as f32;
+    let scale = 1.0 / (n * 1023.0);
+    let mean = [
+        (total_rgb[0] as f64 * scale) as f32,
+        (total_rgb[1] as f64 * scale) as f32,
+        (total_rgb[2] as f64 * scale) as f32,
+    ];
+    let mut buckets = [mean; COLOR_BUCKETS];
+    fill_empty_buckets(&bucket_rgb, &bucket_n, mean, &mut buckets);
+    Some((luma, BackdropColor { mean, buckets, vertical }))
+}
+
+fn fill_empty_buckets(
+    sums: &[[u64; 3]; COLOR_BUCKETS],
+    counts: &[u64; COLOR_BUCKETS],
+    fallback: [f32; 3],
+    out: &mut [[f32; 3]; COLOR_BUCKETS],
+) {
+    let mut populated = [false; COLOR_BUCKETS];
+    for i in 0..COLOR_BUCKETS {
+        if counts[i] > 0 {
+            let inv = 1.0 / (counts[i] as f64 * 1023.0);
+            out[i] = [
+                (sums[i][0] as f64 * inv) as f32,
+                (sums[i][1] as f64 * inv) as f32,
+                (sums[i][2] as f64 * inv) as f32,
+            ];
+            populated[i] = true;
+        }
+    }
+    // When the glass is narrower than COLOR_BUCKETS texels, fill gaps from nearest populated bucket.
+    for i in 0..COLOR_BUCKETS {
+        if populated[i] {
+            continue;
+        }
+        let nearest = (0..COLOR_BUCKETS)
+            .filter(|&j| populated[j])
+            .min_by_key(|&j| j.abs_diff(i));
+        out[i] = nearest.map_or(fallback, |j| out[j]);
+    }
+}
+
+/// The mean brightness of the texels `rect` (`x0, y0, x1, y1`, end exclusive) of a block of `R10G10B10A2` texels whose rows are `pitch`
+/// bytes apart. `None` when the rectangle is empty or reaches beyond `bytes`.
+#[cfg(test)]
+pub(super) fn mean_luma(bytes: &[u8], pitch: usize, rect: (u32, u32, u32, u32)) -> Option<f32> {
+    mean_luma_and_color(bytes, pitch, rect).map(|(l, _)| l)
 }
 
 #[cfg(test)]
@@ -167,5 +267,27 @@ mod tests {
                 assert!(x0 < x1 && y0 < y1 && x1 <= lw && y1 <= lh, "level {level} glass {gw}x{gh}: {x0},{y0},{x1},{y1} in {lw}x{lh}");
             }
         }
+    }
+
+    #[test]
+    fn color_strip_samples_local_buckets_and_interpolates() {
+        // 16 x 2 horizontal strip: left half pure blue, right half pure red.
+        let b = block(16, 2, 64, |x, _| if x < 8 { texel(0, 0, 1023) } else { texel(1023, 0, 0) });
+        let (luma, col) = mean_luma_and_color(&b, 64, (0, 0, 16, 2)).unwrap();
+        assert!(!col.vertical);
+        assert!((col.mean[0] - 0.5).abs() < 1e-4 && col.mean[1] < 1e-4 && (col.mean[2] - 0.5).abs() < 1e-4);
+        assert!((luma - (0.2126 + 0.0722) * 0.5).abs() < 1e-3);
+        let left = col.sample_at(0.1);
+        assert!(left[2] > 0.99 && left[0] < 0.01, "left edge is blue: {left:?}");
+        let right = col.sample_at(0.9);
+        assert!(right[0] > 0.99 && right[2] < 0.01, "right edge is red: {right:?}");
+        // Midpoint interpolates between bucket 7 (blue) and bucket 8 (red).
+        let mid = col.sample_at(0.5);
+        assert!((mid[0] - 0.5).abs() < 0.05 && (mid[2] - 0.5).abs() < 0.05, "midpoint blends: {mid:?}");
+        // Narrow glass (2 px wide) populates all buckets without NaN/zero gaps.
+        let narrow = block(2, 1, 8, |x, _| if x == 0 { texel(0, 1023, 0) } else { texel(0, 0, 1023) });
+        let (_, nc) = mean_luma_and_color(&narrow, 8, (0, 0, 2, 1)).unwrap();
+        assert!(nc.sample_at(0.0)[1] > 0.99);
+        assert!(nc.sample_at(1.0)[2] > 0.99);
     }
 }
