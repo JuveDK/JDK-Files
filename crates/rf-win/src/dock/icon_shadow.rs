@@ -129,7 +129,11 @@ pub fn aura_mask(src: &Bgra) -> AuraMask {
         return AuraMask { width: 0, height: 0, src_width: src.width, src_height: src.height, pad: 0, alpha: Vec::new() };
     }
     let side = sw.max(sh);
-    let pad = ((side + 3) / 7).clamp(3, 9);
+    let dil_r = ((side + 14) / 28).clamp(1, 3);
+    let blur_r = ((side + 8) / 16).clamp(2, 5);
+    // Total reach of circular dilation + 2 separable box-blur passes is `dil_r + 2 * blur_r`.
+    // Adding 2 px guarantees every outer boundary pixel is strictly 0 alpha (zero square-frame cutoff).
+    let pad = dil_r + 2 * blur_r + 2;
     let (w, h) = (sw + 2 * pad, sh + 2 * pad);
     let mut base = vec![0.0f32; w * h];
     for y in 0..sh {
@@ -137,8 +141,6 @@ pub fn aura_mask(src: &Bgra) -> AuraMask {
             base[(y + pad) * w + (x + pad)] = src.data[(y * sw + x) * 4 + 3] as f32;
         }
     }
-    let dil_r = (pad / 3).max(1);
-    let blur_r = (pad / 2).max(1);
     let mut a = dilate_disc(&base, w, h, dil_r);
     let mut tmp = vec![0.0f32; w.max(h)];
     let mut line = vec![0.0f32; w.max(h)];
@@ -291,5 +293,18 @@ mod tests {
         let p = ((15 + mask.pad as usize) * tinted.width as usize + (4 + mask.pad as usize)) * 4;
         assert_eq!(&tinted.data[p..p + 3], &[30, 180, 250], "straight BGRA order");
         assert!(tinted.data[p + 3] > 20);
+
+        // Even a 100% full-bleed solid 64x64 square icon must fade strictly to 0 alpha on all 4 mask borders.
+        let full = square(64, 0, 64, 255);
+        let fm = aura_mask(&full);
+        let (fw, fh) = (fm.width as usize, fm.height as usize);
+        for x in 0..fw {
+            assert_eq!(fm.alpha[x], 0, "top border clipped at x={x}");
+            assert_eq!(fm.alpha[(fh - 1) * fw + x], 0, "bottom border clipped at x={x}");
+        }
+        for y in 0..fh {
+            assert_eq!(fm.alpha[y * fw], 0, "left border clipped at y={y}");
+            assert_eq!(fm.alpha[y * fw + (fw - 1)], 0, "right border clipped at y={y}");
+        }
     }
 }

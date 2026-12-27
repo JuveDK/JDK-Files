@@ -1836,7 +1836,35 @@ impl Render for MiddleIsland {
 
         // the glass and the part of the window that takes the pointer follow the frame (only what moved is sent on)
         let scale = env.unit();
-        let boxes: Vec<[f32; 4]> = pic.out_of_glass.iter().chain(&posed).map(|b| physical(plan::to_device(*b, scale))).collect();
+        let aura_on = super::icon_aura::is_enabled(cx);
+        let mut aura_boxes: Vec<[f32; 4]> = Vec::new();
+        if aura_on && !titles {
+            for (ix, item) in self.items.iter().enumerate() {
+                if !matches!(item, DockItem::App(_) | DockItem::Place(_)) {
+                    continue;
+                }
+                let d = draws[ix];
+                let g = d.grow * d.w;
+                let drawn_w = (d.w + 2.0 * g).max(0.0);
+                // Match `AuraMask`'s full padded reach (`pad_frac` up to ~0.30) so `SetWindowRgn` never
+                // slices the contour glow into a square box when an icon magnifies above the glass.
+                let pad = (drawn_w * 0.30).ceil();
+                let bx = (d.x + d.dx - g - pad).max(0.0);
+                let by = (top_room - d.up - d.w - g - pad).max(0.0);
+                let bw = (drawn_w + 2.0 * pad).min((vw - bx).max(0.0));
+                let bh = (drawn_w + 2.0 * pad).min((vh - by).max(0.0));
+                if by < pic.glass[1] && bw > 0.0 && bh > 0.0 {
+                    aura_boxes.push([bx, by, bw, bh]);
+                }
+            }
+        }
+        let boxes: Vec<[f32; 4]> = pic
+            .out_of_glass
+            .iter()
+            .chain(&posed)
+            .chain(&aura_boxes)
+            .map(|b| physical(plan::to_device(*b, scale)))
+            .collect();
         let mut glass_px = plan::to_device(pic.glass, scale);
         // (the glass's bottom edge, which does not move while the dock grows or shrinks)
         let bottom_px = (pic.glass[1] + pic.glass[3]) * scale;
@@ -2064,7 +2092,8 @@ impl Render for MiddleIsland {
                     let under = shadow_o.zip(self.icon_srcs.get(ix).and_then(|k| k.as_ref())).and_then(|(o, (key, _))| Some((self.levels.get(key)?.shadow(drawn_px)?, o)));
                     let picture: AnyElement = match shown {
                         Some(img) => {
-                            let layer = aura.and_then(|c| super::icon_aura::silhouette_layer(&img, c, w * k, w * k));
+                            let vis_side = (w * (1.0 + 2.0 * grow)).max(4.0) * k;
+                            let layer = aura.and_then(|c| super::icon_aura::silhouette_layer(&img, c, vis_side, vis_side));
                             let base: AnyElement = match under {
                                 Some((s, o)) => div().relative().size_full().child(super::icon_shadow::layer(s, o)).child(gpui_kit::img(img).size_full()).into_any_element(),
                                 None => gpui_kit::img(img).size_full().into_any_element(),
