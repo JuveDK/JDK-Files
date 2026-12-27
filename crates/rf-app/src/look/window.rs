@@ -86,6 +86,8 @@ pub struct LookWindow {
     user_size: Option<(f32, f32)>,
     /// Az önce biz boyutladık: bu süre içindeki boyut değişikliği bizimdir, kullanıcının değil.
     resizing_until: Option<std::time::Instant>,
+    /// Tracks minimized state transitions so the active explorer right panel updates live.
+    was_minimized: bool,
 }
 
 /// Whether fitting the next file changes the window size enough to see. A frame or two of
@@ -225,7 +227,7 @@ impl LookWindow {
         // Who changed the size? Right after our own resize it is us (the window may settle on a
         // size a pixel or a frame off the one asked for); any other change is the user's, and
         // that size is then kept for the next files.
-        subs.push(cx.observe_window_bounds(window, |this: &mut Self, window, _| {
+        subs.push(cx.observe_window_bounds(window, |this: &mut Self, window, cx| {
             let b = window.bounds();
             let now = (f32::from(b.size.width), f32::from(b.size.height));
             let ours = this.resizing_until.is_some_and(|t| std::time::Instant::now() < t);
@@ -238,6 +240,23 @@ impl LookWindow {
                 this.user_size = Some(now);
                 this.programmatic = now;
             }
+            let min_now = rf_win::window::is_minimized(this.hwnd);
+            if min_now != this.was_minimized {
+                this.was_minimized = min_now;
+                cx.spawn(async move |_, cx| {
+                    let _ = cx.update(|cx| cx.refresh_windows());
+                })
+                .detach();
+            }
+        }));
+        subs.push(cx.on_release(|_: &mut Self, cx| {
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| {
+                    super::LookManager::prune_dead(cx);
+                    cx.refresh_windows();
+                });
+            })
+            .detach();
         }));
         let focus = cx.focus_handle();
         if cx.global::<LookSettings>().look_focus_on_open {
@@ -300,6 +319,7 @@ impl LookWindow {
             programmatic: (0.0, 0.0),
             user_size: None,
             resizing_until: None,
+            was_minimized: false,
         };
         let b = window.bounds();
         v.programmatic = (f32::from(b.size.width), f32::from(b.size.height));

@@ -59,7 +59,7 @@ impl Default for LookSettings {
             look_backdrop_color: None,
             look_topmost: false,
             look_topmost_settled: true,
-            look_show_in_taskbar: false,
+            look_show_in_taskbar: true,
             look_hold_to_close: true,
             look_close_on_lost_focus: false,
             look_show_reload: false,

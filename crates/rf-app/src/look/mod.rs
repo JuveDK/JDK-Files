@@ -28,6 +28,39 @@ pub struct ShowOpts {
     pub pin: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenWindowKind {
+    Image,
+    Video,
+    Audio,
+    Other,
+}
+
+impl OpenWindowKind {
+    pub fn from_path(path: &std::path::Path) -> Self {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if viewers::image::EXTENSIONS.contains(&ext.as_str()) {
+            return Self::Image;
+        }
+        match ext.as_str() {
+            "mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a" | "aac" | "wma" | "aiff" | "aif" | "alac" | "mid" | "midi" => Self::Audio,
+            "mp4" | "mkv" | "webm" | "avi" | "mov" | "wmv" | "m4v" | "flv" | "ts" | "m2ts" | "mts" | "mpg" | "mpeg" | "3gp" => Self::Video,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OpenWindowInfo {
+    pub handle: WindowHandle<LookWindow>,
+    pub hwnd: isize,
+    pub path: PathBuf,
+    pub title: SharedString,
+    pub kind: OpenWindowKind,
+    pub minimized: bool,
+    pub pinned: bool,
+}
+
 /// Önizleme pencereleri: sabitlenmemiş tek bir etkin pencere ve sabitlenmişler.
 #[derive(Default)]
 pub struct LookManager {
@@ -134,8 +167,134 @@ impl LookManager {
         }
     }
 
+    /// Opens an independent floating media viewer window (e.g. from the context-menu preview).
+    /// Always runs as a real taskbar/Dock window so minimizing docks it cleanly in the taskbar
+    /// instead of floating at the bottom-left of the screen, and keeps existing audio/image
+    /// viewers untouched so multiple media instances coexist smoothly.
+    pub fn open_media_window(path: PathBuf, cx: &mut App) {
+        let _ = config::get(cx);
+        trace::start();
+        let path = native(path);
+        Self::prune_dead(cx);
+        // If this exact file is already open in a viewer window, restore and focus it.
+        let existing = {
+            let m = Self::global(cx);
+            m.active.iter().chain(m.pinned.iter()).copied().collect::<Vec<_>>()
+        };
+        for h in existing {
+            if let Ok((same, hwnd)) = h.read_with(cx, |v, _| (v.path == path, v.hwnd))
+                && same
+            {
+                rf_win::window::restore_and_focus(hwnd);
+                cx.refresh_windows();
+                return;
+            }
+        }
+        let open_count = {
+            let m = Self::global(cx);
+            usize::from(m.active.is_some()) + m.pinned.len()
+        };
+        Self::open_ex(path, ShowOpts { topmost: false, pin: true }, None, true, open_count, cx);
+        cx.refresh_windows();
+    }
+
+    pub fn prune_dead(cx: &mut App) {
+        Self::report_windows(cx);
+    }
+
+    pub fn has_open_windows(cx: &App) -> bool {
+        let Some(m) = cx.try_global::<LookManager>() else { return false };
+        let any_active = m.active.is_some_and(|h| h.read_with(cx, |v, _| v.hwnd != 0).unwrap_or(false));
+        any_active || m.pinned.iter().any(|h| h.read_with(cx, |v, _| v.hwnd != 0).unwrap_or(false))
+    }
+
+    pub fn open_windows(cx: &App) -> Vec<OpenWindowInfo> {
+        let Some(m) = cx.try_global::<LookManager>() else { return Vec::new() };
+        let mut out = Vec::new();
+        for h in m.active.iter().chain(m.pinned.iter()).copied() {
+            if let Ok((hwnd, path, title, pinned)) = h.read_with(cx, |v, _| (v.hwnd, v.path.clone(), v.title.clone(), v.pinned)) {
+                if hwnd == 0 || !rf_win::window::exists(hwnd) {
+                    continue;
+                }
+                let minimized = rf_win::window::is_minimized(hwnd);
+                let kind = OpenWindowKind::from_path(&path);
+                out.push(OpenWindowInfo { handle: h, hwnd, path, title, kind, minimized, pinned });
+            }
+        }
+        out
+    }
+
+    pub fn focus_window(handle: WindowHandle<LookWindow>, cx: &mut App) {
+        if let Ok(hwnd) = handle.read_with(cx, |v, _| v.hwnd) {
+            rf_win::window::restore_and_focus(hwnd);
+        } else {
+            Self::prune_dead(cx);
+        }
+        cx.refresh_windows();
+    }
+
+    pub fn close_window(handle: WindowHandle<LookWindow>, cx: &mut App) {
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+        let m = Self::global(cx);
+        if m.active == Some(handle) {
+            m.active = None;
+        }
+        m.pinned.retain(|h| *h != handle);
+        Self::report_windows(cx);
+        cx.refresh_windows();
+    }
+
+    pub fn close_all_windows(cx: &mut App) {
+        let handles: Vec<_> = {
+            let m = Self::global(cx);
+            let all: Vec<_> = m.active.take().into_iter().chain(m.pinned.drain(..)).collect();
+            all
+        };
+        for h in handles {
+            let _ = h.update(cx, |_, window, _| window.remove_window());
+        }
+        Self::report_windows(cx);
+        cx.refresh_windows();
+    }
+
     /// `other`: a second file, compared with `path` (see [`LookManager::compare`]).
     fn open(path: PathBuf, opts: ShowOpts, other: Option<PathBuf>, cx: &mut App) {
+        Self::open_ex(path, opts, other, false, 0, cx);
+    }
+
+fn cascade_rect(mut r: Rect, work: Rect, cascade_index: usize) -> Rect {
+    if cascade_index > 0 {
+        let step = ((cascade_index % 8) as f32) * 28.0;
+        let max_x = (work.x + work.w - r.w).max(work.x);
+        let max_y = (work.y + work.h - r.h).max(work.y);
+        r.x = (r.x + step).min(max_x);
+        r.y = (r.y + step).min(max_y);
+    }
+    r
+}
+
+fn schedule_post_open_win32(hwnd: isize, show_in_taskbar: bool, topmost: bool, standalone_media: bool, cx: &mut App) {
+    if hwnd == 0 {
+        return;
+    }
+    // Run Win32 SetWindowPos / taskbar styling on the next foreground turn, strictly
+    // outside any mutable App borrow (`open_window_sync` / `flush_effects`), so
+    // synchronous WM_MOVE / WM_SIZE messages never hit `RefCell already borrowed`.
+    cx.spawn(async move |cx| {
+        rf_win::look::win::set_show_in_taskbar(hwnd, show_in_taskbar);
+        if topmost {
+            rf_win::look::win::set_topmost(hwnd, true);
+        } else if standalone_media {
+            rf_win::window::restore_and_focus(hwnd);
+        } else {
+            rf_win::look::win::raise_without_focus(hwnd);
+        }
+        let _ = cx.update(|cx| cx.refresh_windows());
+    })
+    .detach();
+}
+
+    fn open_ex(path: PathBuf, opts: ShowOpts, other: Option<PathBuf>, standalone_media: bool, cascade_index: usize, cx: &mut App) {
         let s = config::get(cx).clone();
         let work = rect(rf_win::look::win::work_area_at_cursor());
         // a file in a slow place (a network drive) opens off the UI thread, in the window (two compared files always do)
@@ -146,8 +305,10 @@ impl LookManager {
             None => window::prepare_viewer(&path, cx),
         };
         let size = geometry::fit(prepared.preferred, work, prepared.fit_ratio);
-        let r = geometry::first_rect(size, work);
-        let topmost = opts.topmost || s.look_topmost;
+        let r = Self::cascade_rect(geometry::first_rect(size, work), work, cascade_index);
+        let topmost = if standalone_media { opts.topmost } else { opts.topmost || s.look_topmost };
+        let focus = standalone_media || s.look_focus_on_open;
+        let show_in_taskbar = standalone_media || s.look_show_in_taskbar;
         // imlecin monitörü: GPUI koordinatları o monitörün ölçeğiyle çevirsin (çok monitörlü, farklı DPI)
         let display_id = cx
             .displays()
@@ -162,38 +323,30 @@ impl LookManager {
             window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(r.x), px(r.y)), size: gpui_kit::size(px(r.w), px(r.h)) })),
             window_min_size: Some(gpui_kit::size(px(320.), px(180.))),
             window_background: backdrop(&s),
-            focus: s.look_focus_on_open,
+            focus,
             ..TitleBar::window_options()
         };
         // (a name of its own on Linux: the compositor's rules can float the preview instead of tiling it beside the list, issue 2)
         #[cfg(target_os = "linux")]
         let options = WindowOptions { app_id: Some("com.rustyfiles.directlook".into()), ..options };
-        let show_in_taskbar = s.look_show_in_taskbar;
         match cx.open_window_sync(options, move |window, cx| {
-            let hwnd = window::hwnd_of(window);
-            rf_win::look::win::set_show_in_taskbar(hwnd, show_in_taskbar);
-            if topmost {
-                rf_win::look::win::set_topmost(hwnd, true);
-            }
             cx.new(|cx| {
                 let mut w = LookWindow::new(path, topmost, viewer, prepared, window, cx);
                 w.other = other;
+                if standalone_media {
+                    w.pinned = true;
+                }
                 w
             })
         }) {
             Ok(h) => {
-                // Not kept on top: in front of the window it was opened from all the same and without taking the keyboard from
-                // the list (issues 1197 and 3030). With focus on open Windows can still refuse the foreground to this process
-                // and leave the preview behind the main window. Raised at once and again after the first frame since a covered
-                // window may not draw that frame until it is seen.
-                if !topmost {
-                    let _ = h.update(cx, |v, window, _| {
-                        let hwnd = v.hwnd;
-                        rf_win::look::win::raise_without_focus(hwnd);
-                        window.on_next_frame(move |_, _| rf_win::look::win::raise_without_focus(hwnd));
-                    });
+                let hwnd = h.read_with(cx, |v, _| v.hwnd).unwrap_or(0);
+                Self::schedule_post_open_win32(hwnd, show_in_taskbar, topmost, standalone_media, cx);
+                if standalone_media {
+                    Self::global(cx).pinned.push(h);
+                } else {
+                    Self::global(cx).active = Some(h);
                 }
-                Self::global(cx).active = Some(h);
                 Self::report_windows(cx);
                 if slow {
                     let _ = h.update(cx, |v, window, cx| v.load_in_background(true, window, cx));
@@ -385,5 +538,25 @@ mod tests {
         let (mut active, mut pinned) = (Some(2u64), vec![1u64]);
         assert_eq!(toggle_membership(&mut active, &mut pinned, 9, id), Toggle::Untracked);
         assert_eq!((active, pinned.as_slice()), (Some(2), [1].as_slice()));
+    }
+
+    #[test]
+    fn open_window_kind_classifies_media_extensions_and_cascades_within_work_area() {
+        use super::{LookManager, OpenWindowKind, Rect};
+        use std::path::Path;
+        assert_eq!(OpenWindowKind::from_path(Path::new("photo.PNG")), OpenWindowKind::Image);
+        assert_eq!(OpenWindowKind::from_path(Path::new("song.mp3")), OpenWindowKind::Audio);
+        assert_eq!(OpenWindowKind::from_path(Path::new("clip.MP4")), OpenWindowKind::Video);
+        assert_eq!(OpenWindowKind::from_path(Path::new("readme.txt")), OpenWindowKind::Other);
+
+        let work = Rect { x: 0.0, y: 0.0, w: 1000.0, h: 700.0 };
+        let base = Rect { x: 200.0, y: 150.0, w: 500.0, h: 400.0 };
+        let r0 = LookManager::cascade_rect(base, work, 0);
+        let r1 = LookManager::cascade_rect(base, work, 1);
+        let r_clamped = LookManager::cascade_rect(Rect { x: 490.0, y: 290.0, w: 500.0, h: 400.0 }, work, 5);
+        assert_eq!((r0.x, r0.y), (200.0, 150.0));
+        assert_eq!((r1.x, r1.y), (228.0, 178.0));
+        assert!(r_clamped.x + r_clamped.w <= work.x + work.w + 0.1);
+        assert!(r_clamped.y + r_clamped.h <= work.y + work.h + 0.1);
     }
 }

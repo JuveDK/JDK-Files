@@ -319,6 +319,24 @@ pub fn bring_to_front(hwnd: isize) {
     bring_to_front_inner(hwnd, true);
 }
 
+/// Restores `hwnd` if it is currently minimized (iconic) and brings it to the foreground.
+pub fn restore_and_focus(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, ShowWindow};
+    if hwnd == 0 {
+        return;
+    }
+    // SAFETY: `hwnd` is checked non-zero above; `IsIconic` and `ShowWindow` validate the
+    // Win32 handle safely and ignore stale handles without dereferencing memory.
+    unsafe {
+        let h = HWND(hwnd as *mut _);
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+    }
+    bring_to_front_inner(hwnd, true);
+}
+
 /// [`bring_to_front`] without the last resort of tapping the Alt key: that tap goes to whatever window is in front and can light up
 /// its menu bar. For a panel the user opened by clicking in our own window the first two ways are enough, and when Windows still
 /// refuses the panel is left on top without the keyboard and closes itself like any panel that never got the foreground.

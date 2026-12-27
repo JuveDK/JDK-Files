@@ -11902,6 +11902,36 @@ impl Render for Workspace {
                         .child(resize_handle("preview-resize", ResizePreview, true)),
                 )
             }
+        } else if self.picker.is_none() {
+            crate::preview::render_open_media_windows(&p, cx).map(|media_card| {
+                div()
+                    .w(px(236.))
+                    .flex_shrink_0()
+                    .h_full()
+                    .border_l_1()
+                    .border_color(p.divider)
+                    .child(
+                        v_flex()
+                            .size_full()
+                            .p_2p5()
+                            .gap_2()
+                            .child(media_card)
+                            .child(
+                                div()
+                                    .id("open-media-show-preview")
+                                    .w_full()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(theme::RADIUS_SM)
+                                    .text_xs()
+                                    .text_color(p.text_secondary)
+                                    .hover(|s| s.bg(p.hover).text_color(p.text))
+                                    .cursor_pointer()
+                                    .child("Mostrar panel de vista previa completo")
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx))),
+                            ),
+                    )
+            })
         } else {
             None
         };

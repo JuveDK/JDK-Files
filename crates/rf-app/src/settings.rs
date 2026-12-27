@@ -2391,7 +2391,7 @@ impl Default for Settings {
             accent_address_bar: false,
             accent_commandbar: false,
             open_rules: Vec::new(),
-            open_packaged_alone: false,
+            open_packaged_alone: true,
             run_in_background: true,
             hide_tray_icon: false,
             show_perf_info: false,

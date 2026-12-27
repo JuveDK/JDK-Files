@@ -1417,6 +1417,149 @@ impl Render for Preview {
     }
 }
 
+/// Renders the compact "Visores abiertos" card listing all active floating media/preview windows
+/// (images, audio players, videos) so they can be restored or closed right from the active explorer's right panel.
+pub(crate) fn render_open_media_windows(p: &Palette, cx: &App) -> Option<AnyElement> {
+    use crate::look::{LookManager, OpenWindowKind};
+    let wins = LookManager::open_windows(cx);
+    if wins.is_empty() {
+        return None;
+    }
+    let count = wins.len();
+    let header = h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .min_w_0()
+                .child(Icon::new(L::AppWindow).size(px(13.)).text_color(p.accent))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .child(format!("Visores abiertos ({count})")),
+                ),
+        )
+        .when(count > 1, |h| {
+            h.child(
+                div()
+                    .id("open-media-close-all")
+                    .px_1p5()
+                    .py(px(2.))
+                    .rounded(theme::RADIUS_SM)
+                    .text_size(px(11.))
+                    .text_color(p.text_secondary)
+                    .hover(|s| s.bg(p.hover).text_color(p.text))
+                    .cursor_pointer()
+                    .child("Cerrar todos")
+                    .on_click(|_, _, cx| {
+                        cx.defer(|cx| LookManager::close_all_windows(cx));
+                    }),
+            )
+        });
+
+    let rows: Vec<AnyElement> = wins
+        .into_iter()
+        .enumerate()
+        .map(|(ix, info)| {
+            let (icon, cat) = match info.kind {
+                OpenWindowKind::Audio => (L::FileMusic, Category::Audio),
+                OpenWindowKind::Video => (L::FileVideoCamera, Category::Video),
+                OpenWindowKind::Image => (L::Image, Category::Image),
+                OpenWindowKind::Other => (L::Eye, Category::Other),
+            };
+            let display_name = info
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| info.title.to_string());
+            let tip: SharedString = info.path.display().to_string().into();
+            let handle_focus = info.handle;
+            let handle_close = info.handle;
+            h_flex()
+                .id(("open-media-row", ix))
+                .w_full()
+                .px_2()
+                .py_1p5()
+                .gap_2()
+                .items_center()
+                .rounded(theme::RADIUS_SM)
+                .bg(p.window_bg.opacity(0.45))
+                .hover(|s| s.bg(p.hover))
+                .active(|s| s.bg(p.pressed))
+                .cursor_pointer()
+                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+                .on_click(move |_, _, cx| {
+                    cx.defer(move |cx| LookManager::focus_window(handle_focus, cx));
+                })
+                .child(Icon::new(icon).size(px(14.)).flex_shrink_0().text_color(theme::kind_color(cat, p.dark)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_xs()
+                        .text_color(p.text)
+                        .child(display_name),
+                )
+                .when(info.minimized, |r| {
+                    r.child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(p.accent.opacity(0.16))
+                            .text_size(px(10.))
+                            .text_color(p.accent)
+                            .flex_shrink_0()
+                            .child("Min"),
+                    )
+                })
+                .child(
+                    div()
+                        .id(("open-media-close", ix))
+                        .size(px(20.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .text_color(p.text_tertiary)
+                        .hover(|s| s.bg(p.pressed).text_color(p.text))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.defer(move |cx| LookManager::close_window(handle_close, cx));
+                        })
+                        .child(Icon::new(L::X).size(px(12.))),
+                )
+                .into_any_element()
+        })
+        .collect();
+
+    Some(
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .p_2()
+            .gap_1p5()
+            .rounded(theme::RADIUS)
+            .bg(p.tile_bg)
+            .border_1()
+            .border_color(p.border)
+            .child(header)
+            .children(rows)
+            .into_any_element(),
+    )
+}
+
 impl Preview {
     /// "2 files selected · Compare", or the two names and "Back to the preview" while their diff is shown.
     fn pair_bar(&self, pair: (PathBuf, PathBuf), shown: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -1462,9 +1605,25 @@ impl Preview {
     /// The pane as it is for one item (what `render` shows under the bar of a pair).
     fn render_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::for_window(window);
+        let open_media = render_open_media_windows(&p, cx);
         let mut col = v_flex().id("preview").size_full().p_3().gap_3().overflow_y_scroll().track_scroll(&self.scroll);
         let Some((path, e)) = self.target.clone() else {
             self.hide_host();
+            if let Some(media_card) = open_media {
+                return col
+                    .child(media_card)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .w_full()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .child(Icon::new(if self.wide.is_some() { L::PanelBottom } else { L::PanelRight }).size(px(32.)).text_color(p.text_tertiary))
+                            .child(div().text_sm().text_color(p.text_secondary).child(t!("Önizleme için bir öğe seçin"))),
+                    )
+                    .into_any_element();
+            }
             return col
                 .items_center()
                 .justify_center()
@@ -1570,6 +1729,7 @@ impl Preview {
         // a text file whose text is shown: no big type icon above it, the text takes the room (issue 800)
         let text_only = !playable && !icons::has_thumbnail(&e) && self.text.as_ref().is_some_and(|(tp, _)| *tp == path);
         col = col
+            .children(open_media)
             .when(!text_only, |c| c.child(visual_box))
             .when(playable, |c| c.child(self.render_player_bar(&p, video, cx)))
             .child(

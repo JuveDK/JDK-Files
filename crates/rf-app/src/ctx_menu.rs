@@ -450,7 +450,10 @@ impl FolderView {
                     meta: initial_meta.into(),
                     thumb: None,
                     run: Rc::new(move |_, cx| {
-                        crate::look::LookManager::show(path_open.clone(), crate::look::ShowOpts::default(), cx);
+                        let p = path_open.clone();
+                        cx.defer(move |cx| {
+                            crate::look::LookManager::open_media_window(p, cx);
+                        });
                     }),
                 }));
                 v.push(Item::Separator);
