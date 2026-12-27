@@ -197,8 +197,8 @@ type RowClick = Rc<dyn Fn(&mut CcView, &mut Window, &mut Context<CcView>)>;
 enum Ev {
     Media(MediaSnapshot),
     Mic(audio::AudioSnapshot),
-    /// The output devices and the programs that play on them, with their levels (read while the mixer is out).
-    Mixer(Vec<MixerDevice>),
+    /// The output devices and the programs that play on them, with their levels and active simultaneous mirrors.
+    Mixer(Vec<MixerDevice>, HashMap<String, Vec<String>>),
     /// What was read off the interface's thread: who uses the microphone and the camera, Windows' dark mode, the power mode.
     Seen(InUse, bool, Option<PowerMode>),
     Wifi(WifiSnapshot),
@@ -308,6 +308,8 @@ pub struct CcView {
     /// The mixer: all active output peripherals and the programs / JDK-Files media playbacks on each,
     /// keyed by `(device_id, app_key)` while dragging.
     mixer: Vec<MixerDevice>,
+    /// Secondary output device IDs actively mirrored per `app_key` (simultaneous multi-peripheral audio).
+    mixer_mirrors: HashMap<String, Vec<String>>,
     mixer_drag: Option<((String, Option<String>), f32)>,
     mixer_route_until: Option<Instant>,
     _mixer_poll: Option<Task<()>>,
@@ -405,6 +407,7 @@ impl CcView {
             mic_drag: None,
             mic_mute_ask: None,
             mixer: Vec::new(),
+            mixer_mirrors: HashMap::new(),
             mixer_drag: None,
             mixer_route_until: None,
             _mixer_poll: None,
@@ -537,7 +540,8 @@ impl CcView {
             detail: self.detail_now().map(|d| {
                 let mixer = if d == Detail::Mixer {
                     let max_rows = self.mixer_max_rows(cx);
-                    cc_model::mixer_column_rows(&self.mixer_apps(), max_rows)
+                    let total_apps: usize = self.mixer.iter().map(|dev| dev.apps.len()).sum();
+                    cc_model::mixer_unified_rows(self.mixer.len(), total_apps, max_rows)
                 } else {
                     0
                 };
@@ -766,11 +770,15 @@ impl CcView {
         cx.notify();
     }
 
-    /// Reads all active output peripherals and every app / JDK-Files media playback off the UI thread.
+    /// Reads all active output peripherals, every app / JDK-Files media playback, and active
+    /// simultaneous multi-output mirrors off the UI thread.
     fn read_mixer(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let mixer = cx.background_executor().spawn(async { appvolume::mixer_all_outputs() }).await;
-            let _ = this.update(cx, |me, cx| me.apply(Ev::Mixer(mixer), cx));
+            let (mixer, mirrors) = cx
+                .background_executor()
+                .spawn(async { (appvolume::mixer_all_outputs(), rf_win::audio_mirror::active_mirrors()) })
+                .await;
+            let _ = this.update(cx, |me, cx| me.apply(Ev::Mixer(mixer, mirrors), cx));
         })
         .detach();
     }
@@ -797,44 +805,123 @@ impl CcView {
         }));
     }
 
-    /// Routes an app or an individual JDK-Files media playback to `target_device`: moves it
-    /// optimistically to the destination column right away, applies Windows AudioPolicyConfig /
-    /// rf-player hot-switch off the UI thread, and reconciles with Windows after the switch settles.
+    /// Toggles one output peripheral ON or OFF for an app or JDK-Files media playback.
+    /// Turning ON a second peripheral enables low-latency simultaneous multi-peripheral audio;
+    /// turning OFF the primary peripheral promotes the next active peripheral seamlessly.
     #[allow(clippy::too_many_arguments)]
-    fn route_mixer_app(
+    fn toggle_mixer_output(
         &mut self,
-        from_device: String,
+        from_primary: String,
         app_key: String,
         pids: Vec<u32>,
         exe: Option<std::path::PathBuf>,
         route_guid: Option<String>,
-        target_device: String,
+        clicked_device: String,
         cx: &mut Context<Self>,
     ) {
-        if !self.shown || self.closing || from_device == target_device {
+        if !self.shown || self.closing {
             return;
         }
-        // Optimistic move in UI so the user sees instant response with zero snap-back.
-        if let Some(src_idx) = self.mixer.iter().position(|d| d.id == from_device)
+        let mut extras: Vec<String> = self
+            .mixer_mirrors
+            .get(&app_key)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| *id != from_primary)
+            .collect();
+
+        let (new_primary, change_primary) = if clicked_device == from_primary {
+            if extras.is_empty() {
+                // Keep at least one active output device (use the Mute button to silence).
+                return;
+            }
+            let promoted = extras.remove(0);
+            (promoted, true)
+        } else if let Some(pos) = extras.iter().position(|id| *id == clicked_device) {
+            extras.remove(pos);
+            (from_primary.clone(), false)
+        } else {
+            extras.push(clicked_device);
+            (from_primary.clone(), false)
+        };
+
+        self.apply_mixer_outputs(from_primary, app_key, pids, exe, route_guid, new_primary, extras, change_primary, cx);
+    }
+
+    /// Right-click shortcut on a peripheral chip: switches the app immediately to ONLY `only_device`.
+    #[allow(clippy::too_many_arguments)]
+    fn solo_mixer_output(
+        &mut self,
+        from_primary: String,
+        app_key: String,
+        pids: Vec<u32>,
+        exe: Option<std::path::PathBuf>,
+        route_guid: Option<String>,
+        only_device: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.shown || self.closing {
+            return;
+        }
+        let has_mirrors = self.mixer_mirrors.get(&app_key).is_some_and(|v| !v.is_empty());
+        if from_primary == only_device && !has_mirrors {
+            return;
+        }
+        let change_primary = from_primary != only_device;
+        self.apply_mixer_outputs(from_primary, app_key, pids, exe, route_guid, only_device, Vec::new(), change_primary, cx);
+    }
+
+    /// Applies updated `(primary, extras)` outputs optimistically in UI and executes Windows
+    /// AudioPolicyConfig + Process Loopback / rf-player multi-sink sync off the UI thread.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_mixer_outputs(
+        &mut self,
+        from_primary: String,
+        app_key: String,
+        pids: Vec<u32>,
+        exe: Option<std::path::PathBuf>,
+        route_guid: Option<String>,
+        new_primary: String,
+        new_extras: Vec<String>,
+        change_primary: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if change_primary
+            && let Some(src_idx) = self.mixer.iter().position(|d| d.id == from_primary)
             && let Some(app_idx) = self.mixer[src_idx].apps.iter().position(|a| a.key == app_key)
         {
             let moved = self.mixer[src_idx].apps.remove(app_idx);
-            if let Some(dst) = self.mixer.iter_mut().find(|d| d.id == target_device) {
+            if let Some(dst) = self.mixer.iter_mut().find(|d| d.id == new_primary) {
                 dst.apps.retain(|a| a.key != moved.key);
                 dst.apps.push(moved);
                 dst.apps.sort_by_key(|a| (!a.system, a.name.to_lowercase(), a.key.clone()));
             }
+        }
+        if new_extras.is_empty() {
+            self.mixer_mirrors.remove(&app_key);
+        } else {
+            self.mixer_mirrors.insert(app_key.clone(), new_extras.clone());
         }
         self.mixer_drag = None;
         self.mixer_route_until = Some(Instant::now() + Duration::from_millis(550));
         self.refit(cx);
         cx.notify();
 
+        let key_bg = app_key;
         cx.spawn(async move |this, cx| {
             let _ = cx
                 .background_executor()
                 .spawn(async move {
-                    appvolume::route_mixer_app(&pids, exe.as_deref(), route_guid.as_deref(), &target_device)
+                    appvolume::set_app_outputs(
+                        &key_bg,
+                        &pids,
+                        exe.as_deref(),
+                        route_guid.as_deref(),
+                        &new_primary,
+                        &new_extras,
+                        change_primary,
+                    )
                 })
                 .await;
             cx.background_executor().timer(Duration::from_millis(600)).await;
@@ -1182,12 +1269,13 @@ impl CcView {
                 }
                 self.mic = Some(m);
             }
-            Ev::Mixer(mixer) => {
+            Ev::Mixer(mixer, mirrors) => {
                 // (a level being dragged or an in-flight route switch is not overwritten by an older reading)
                 let routing = self.mixer_route_until.is_some_and(|t| Instant::now() < t);
                 if !routing && !self.drag.is_some_and(|d| d >= SL_APP) {
                     self.mixer_drag = None;
                     self.mixer = mixer;
+                    self.mixer_mirrors = mirrors;
                 }
             }
             Ev::Seen(using, dark, power) => {
@@ -2083,43 +2171,93 @@ impl CcView {
         } else {
             inner_w
         };
-        let all_targets: Vec<(String, String)> = self
+        let all_targets: Vec<(String, String, L)> = self
             .mixer
             .iter()
-            .map(|d| (d.id.clone(), short_device_label(&d.name)))
+            .map(|d| (d.id.clone(), short_device_label(&d.name), endpoint_glyph(&d.name)))
             .collect();
+
+        // Preserve exact slider slot indices (`cc_model::mixer_slot`) while presenting a clean
+        // top master-peripheral strip + a stable unified app list underneath.
         let mut slot = 0usize;
-        let mut col_elements: Vec<AnyElement> = Vec::with_capacity(device_count);
+        let mut master_cards: Vec<AnyElement> = Vec::with_capacity(device_count);
+        let mut unified_apps: Vec<(usize, usize, usize)> = Vec::new();
         for dev_idx in 0..device_count {
             let apps_len = self.mixer[dev_idx].apps.len();
-            col_elements.push(self.render_mixer_column(dev_idx, slot, col_w, &all_targets, look, cx));
+            master_cards.push(self.render_mixer_master_card(dev_idx, slot, col_w, look, cx));
+            for app_idx in 0..apps_len {
+                unified_apps.push((dev_idx, app_idx, slot + 1 + app_idx));
+            }
             slot += 1 + apps_len;
         }
-        let mut grid_rows = v_flex().w_full().gap(px(cc_model::MIXER_COL_GAP));
-        let mut it = col_elements.into_iter();
+        unified_apps.sort_by(|&(d1, a1, _), &(d2, a2, _)| {
+            let x = &self.mixer[d1].apps[a1];
+            let y = &self.mixer[d2].apps[a2];
+            (x.system, x.name.to_lowercase(), &x.key).cmp(&(y.system, y.name.to_lowercase(), &y.key))
+        });
+
+        let mut master_grid = v_flex().w_full().gap(px(cc_model::MIXER_COL_GAP));
+        let mut it = master_cards.into_iter();
         loop {
             let chunk: Vec<AnyElement> = it.by_ref().take(cols_per_row).collect();
             if chunk.is_empty() {
                 break;
             }
-            let row_el = h_flex()
-                .w_full()
-                .gap(px(cc_model::MIXER_COL_GAP))
-                .items_start()
-                .children(chunk);
-            grid_rows = grid_rows.child(row_el);
+            master_grid = master_grid.child(h_flex().w_full().gap(px(cc_model::MIXER_COL_GAP)).items_start().children(chunk));
         }
-        rows.push(grid_rows.into_any_element());
+        rows.push(master_grid.into_any_element());
+
+        let hint = if device_count > 1 {
+            "Aplicaciones — clic: activar/desactivar salida (varias a la vez) · clic der.: solo esa"
+        } else {
+            "Aplicaciones y reproducciones"
+        };
+        rows.push(
+            div()
+                .w_full()
+                .pt(px(6.))
+                .pb(px(2.))
+                .px(px(2.))
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(look.pal.text_secondary().hsla())
+                .child(hint)
+                .into_any_element(),
+        );
+
+        let app_slider_w = (inner_w - 2.0 * MIXER_COL_PAD - MIXER_ROW_GAP - MIXER_VALUE_W).max(MIXER_MIN_SLIDER_W);
+        if unified_apps.is_empty() {
+            rows.push(
+                div()
+                    .w_full()
+                    .py(px(12.))
+                    .px(px(8.))
+                    .rounded(px(10.))
+                    .bg(look.pal.field_fill().hsla())
+                    .text_xs()
+                    .text_color(look.pal.text_secondary().hsla())
+                    .child("Sin aplicaciones reproduciendo audio ahora mismo")
+                    .into_any_element(),
+            );
+        } else {
+            let mut app_list = v_flex().w_full().gap(px(6.));
+            for (dev_idx, app_idx, app_slot) in unified_apps {
+                let dev = &self.mixer[dev_idx];
+                let app = &dev.apps[app_idx];
+                app_list = app_list.child(self.render_mixer_unified_app_row(dev, app, app_slot, app_slider_w, &all_targets, look, cx));
+            }
+            rows.push(app_list.into_any_element());
+        }
+
         rows.push(self.detail_link("cc-mixer-settings", t!("Ses ayarları"), "ms-settings:apps-volume", look, cx));
         (self.detail_head(t!("Uygulama sesleri").to_string(), None, look, cx), rows)
     }
 
-    fn render_mixer_column(
+    fn render_mixer_master_card(
         &self,
         dev_idx: usize,
         base_slot: usize,
         col_w: f32,
-        all_targets: &[(String, String)],
         look: &Look,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2162,7 +2300,7 @@ impl CcView {
                 .into_any_element()
         };
         let header = h_flex()
-            .h(px(26.))
+            .h(px(24.))
             .w_full()
             .gap(px(6.))
             .items_center()
@@ -2183,37 +2321,7 @@ impl CcView {
         let (frac, muted) = (self.mixer_level(dev, None, cx), self.mixer_muted(dev, None, cx));
         let glyph = audio::glyph(&audio::AudioSnapshot { available: true, volume: frac, muted, ..Default::default() });
         let master_slider_w = mixer_col_slider_width(col_w, true);
-        let mute_dev_id = dev_id.clone();
-        let master_row = self.mixer_master_row(base_slot, dev_idx, glyph, frac, muted, master_slider_w, mute_dev_id, look, cx);
-
-        let other_targets: Vec<(String, String)> = all_targets
-            .iter()
-            .filter(|(id, _)| *id != dev.id)
-            .map(|(id, label)| (id.to_owned(), label.to_owned()))
-            .collect();
-        let app_slider_w = mixer_col_slider_width(col_w, false);
-        let mut app_rows: Vec<AnyElement> = Vec::with_capacity(dev.apps.len().max(1));
-        if dev.apps.is_empty() {
-            let empty_msg = if other_targets.is_empty() {
-                "Sin aplicaciones activas"
-            } else {
-                "Sin apps aquí — mueve cualquiera con ⇄"
-            };
-            app_rows.push(
-                div()
-                    .py(px(10.))
-                    .px(px(4.))
-                    .text_xs()
-                    .text_color(secondary)
-                    .child(empty_msg)
-                    .into_any_element(),
-            );
-        } else {
-            for (idx, app) in dev.apps.iter().enumerate() {
-                let slot = base_slot + 1 + idx;
-                app_rows.push(self.render_mixer_app_row(dev, app, slot, app_slider_w, &other_targets, look, cx));
-            }
-        }
+        let master_row = self.mixer_master_row(base_slot, dev_idx, glyph, frac, muted, master_slider_w, dev_id, look, cx);
 
         v_flex()
             .flex_1()
@@ -2223,11 +2331,9 @@ impl CcView {
             .rounded(px(10.))
             .bg(look.pal.field_fill().hsla())
             .border_1()
-            .border_color(look.pal.separator().hsla())
+            .border_color(if dev.default { look.accent.opacity(0.45) } else { look.pal.separator().hsla() })
             .child(header)
             .child(master_row)
-            .child(div().h(px(1.)).w_full().my(px(2.)).bg(look.pal.separator().hsla()))
-            .children(app_rows)
             .into_any_element()
     }
 
@@ -2278,38 +2384,63 @@ impl CcView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_route_pill(
+    fn render_output_chip(
         &self,
         id_index: usize,
-        from_device: &str,
+        primary_device: &str,
         app: &MixerApp,
         target_id: &str,
         target_label: &str,
-        accent: Hsla,
+        target_icon: L,
+        active: bool,
+        look: &Look,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let from_dev = from_device.to_owned();
+        let from_dev = primary_device.to_owned();
         let app_key = app.key.to_owned();
         let pids = app.pids.to_vec();
         let exe = app.exe.as_deref().map(std::path::Path::to_path_buf);
         let guid = app.route_guid.as_deref().map(str::to_owned);
         let tid = target_id.to_owned();
-        let pill_text = format!("⇄ {target_label}");
-        div()
-            .id(("cc-mixer-route", id_index))
+
+        let from_solo = from_dev.clone();
+        let key_solo = app_key.clone();
+        let pids_solo = pids.clone();
+        let exe_solo = exe.clone();
+        let guid_solo = guid.clone();
+        let tid_solo = tid.clone();
+
+        let accent = look.accent;
+        let bg = if active { accent.opacity(0.22) } else { look.pal.field_fill().hsla() };
+        let bg_hover = if active { accent.opacity(0.32) } else { look.pal.hover_fill().hsla() };
+        let border = if active { accent.opacity(0.68) } else { look.pal.separator().hsla() };
+        let fg = if active { accent } else { look.pal.text_secondary().hsla() };
+        let tip: SharedString = if active {
+            format!("Activo en {target_label} — clic para desactivar · clic derecho para solo aquí")
+        } else {
+            format!("Clic para sumar {target_label} en simultáneo · clic derecho para mover solo aquí")
+        }
+        .into();
+
+        h_flex()
+            .id(("cc-mixer-chip", id_index))
             .flex_shrink_0()
-            .px(px(5.))
-            .py(px(1.))
-            .rounded(px(5.))
-            .bg(accent.opacity(0.14))
-            .hover(move |s| s.bg(accent.opacity(0.28)))
+            .h(px(22.))
+            .px(px(7.))
+            .gap(px(4.))
+            .items_center()
+            .rounded(px(6.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .hover(move |s| s.bg(bg_hover))
             .cursor_pointer()
-            .text_size(px(10.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(accent)
-            .child(pill_text)
+            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+            .when(active, |d| d.child(Icon::new(L::Check).size(px(11.)).text_color(fg)))
+            .child(Icon::new(target_icon).size(px(11.)).text_color(fg))
+            .child(div().text_size(px(11.)).font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).text_color(fg).child(target_label.to_owned()))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.route_mixer_app(
+                this.toggle_mixer_output(
                     from_dev.to_owned(),
                     app_key.to_owned(),
                     pids.to_vec(),
@@ -2319,17 +2450,29 @@ impl CcView {
                     cx,
                 );
             }))
+            .on_mouse_up(MouseButton::Right, cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.solo_mixer_output(
+                    from_solo.to_owned(),
+                    key_solo.to_owned(),
+                    pids_solo.to_vec(),
+                    exe_solo.as_deref().map(std::path::Path::to_path_buf),
+                    guid_solo.as_deref().map(str::to_owned),
+                    tid_solo.to_owned(),
+                    cx,
+                );
+            }))
             .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_mixer_app_row(
+    fn render_mixer_unified_app_row(
         &self,
         dev: &MixerDevice,
         app: &MixerApp,
         slot: usize,
         slider_w: f32,
-        other_targets: &[(String, String)],
+        all_targets: &[(String, String, L)],
         look: &Look,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2344,7 +2487,7 @@ impl CcView {
         let mute_key = app.key.clone();
         let mute_btn = div()
             .id(("cc-mixer-mute", slot))
-            .size(px(20.))
+            .size(px(22.))
             .flex_shrink_0()
             .rounded(px(5.))
             .flex()
@@ -2354,22 +2497,42 @@ impl CcView {
             .hover(move |s| s.bg(hover))
             .child(
                 Icon::new(if muted { L::VolumeX } else { L::Volume2 })
-                    .size(px(12.))
+                    .size(px(13.))
                     .text_color(if muted { look.accent } else { secondary }),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_mixer_mute(mute_dev.clone(), Some(mute_key.clone()), muted, cx);
             }));
 
-        let mut route_btns: Vec<AnyElement> = Vec::new();
-        if !app.system && (!app.pids.is_empty() || app.route_guid.is_some()) {
-            for (t_idx, (target_id, target_label)) in other_targets.iter().enumerate() {
-                route_btns.push(self.render_route_pill(slot * 8 + t_idx, &dev.id, app, target_id, target_label, look.accent, cx));
+        let mirrors = self.mixer_mirrors.get(&app.key);
+        let routable = !app.system && (!app.pids.is_empty() || app.route_guid.is_some()) && all_targets.len() > 1;
+        let mut active_count = 1usize;
+        let mut chips: Vec<AnyElement> = Vec::new();
+        if routable {
+            for (t_idx, (tid, tlabel, ticon)) in all_targets.iter().enumerate() {
+                let is_on = *tid == dev.id || mirrors.is_some_and(|m| m.iter().any(|x| x == tid));
+                if is_on && *tid != dev.id {
+                    active_count += 1;
+                }
+                chips.push(self.render_output_chip(slot * 16 + t_idx, &dev.id, app, tid, tlabel, *ticon, is_on, look, cx));
             }
         }
 
+        let sync_badge = (active_count >= 2).then(|| {
+            div()
+                .flex_shrink_0()
+                .px(px(5.))
+                .py(px(1.))
+                .rounded(px(5.))
+                .bg(look.accent.opacity(0.18))
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(look.accent)
+                .child(format!("×{active_count} Sync"))
+        });
+
         let top_line = h_flex()
-            .h(px(22.))
+            .min_h(px(24.))
             .w_full()
             .gap(px(6.))
             .items_center()
@@ -2384,8 +2547,9 @@ impl CcView {
                     .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
                     .child(picture),
             )
-            .child(div().flex_1().min_w_0().truncate().text_xs().font_weight(FontWeight::MEDIUM).child(label))
-            .children(route_btns)
+            .child(div().flex_1().min_w_0().truncate().text_xs().font_weight(FontWeight::SEMIBOLD).child(label))
+            .children(sync_badge)
+            .children(chips)
             .child(mute_btn);
 
         let value = if muted {
@@ -2403,8 +2567,12 @@ impl CcView {
 
         v_flex()
             .w_full()
-            .py(px(3.))
-            .gap(px(2.))
+            .p(px(MIXER_COL_PAD))
+            .gap(px(3.))
+            .rounded(px(10.))
+            .bg(look.pal.field_fill().hsla())
+            .border_1()
+            .border_color(if active_count >= 2 { look.accent.opacity(0.38) } else { look.pal.separator().hsla() })
             .child(top_line)
             .child(slider_line)
             .into_any_element()

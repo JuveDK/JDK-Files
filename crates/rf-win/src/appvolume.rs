@@ -129,6 +129,10 @@ pub fn owner_of(pid: u32, parent_of: &dyn Fn(u32) -> Option<u32>, created: &dyn 
 // ---------------------------------------------------------------- the system
 
 /// Every process and its parent, as the system lists them now.
+pub(crate) fn process_parents_snapshot() -> HashMap<u32, u32> {
+    parents()
+}
+
 fn parents() -> HashMap<u32, u32> {
     let mut out = HashMap::new();
     // SAFETY: the snapshot handle is used and closed here; `dwSize` is set as the API asks.
@@ -260,6 +264,9 @@ fn device_sessions(dev: &IMMDevice, system: bool) -> Vec<Session> {
             let Ok(volume) = control.cast::<ISimpleAudioVolume>() else { continue };
             let display_name = control.GetDisplayName().map(take_pwstr).unwrap_or_default();
             let grouping = control.GetGroupingParam().unwrap_or_default();
+            if grouping.data3 == crate::audio_mirror::MIRROR_SESSION_MARKER {
+                continue;
+            }
             out.push(Session { pid, system: is_system, active, volume, display_name, grouping });
         }
     }
@@ -890,6 +897,46 @@ pub fn route_mixer_app(pids: &[u32], exe: Option<&std::path::Path>, route_guid: 
         }
     }
     ok
+}
+
+/// Applies the complete set of active output peripherals for one mixer app:
+/// - `primary_device_id` receives the app's native audio stream (via `AudioPolicyConfig` for external apps,
+///   or the primary WASAPI sink for JDK-Files media windows).
+/// - `extra_device_ids` play the exact same app simultaneously in low-latency sync (via native multi-sink
+///   PCM fan-out for JDK-Files media players, or Windows 10/11 Process Loopback + `IAudioClient3` for external apps).
+pub fn set_app_outputs(
+    app_key: &str,
+    pids: &[u32],
+    exe: Option<&std::path::Path>,
+    route_guid: Option<&str>,
+    primary_device_id: &str,
+    extra_device_ids: &[String],
+    change_primary: bool,
+) -> bool {
+    let extras: Vec<String> = extra_device_ids
+        .iter()
+        .filter(|id| !id.trim().is_empty() && id.as_str() != primary_device_id)
+        .cloned()
+        .collect();
+    if let Some(hex) = route_guid.filter(|s| !s.is_empty()) {
+        let dir = std::env::temp_dir().join("jdkfiles-audio-routes");
+        if std::fs::create_dir_all(&dir).is_err() {
+            return false;
+        }
+        let mut payload = String::from(primary_device_id);
+        for extra in &extras {
+            payload.push('\n');
+            payload.push_str(extra);
+        }
+        crate::audio_mirror::record_media_mirrors(app_key, &extras);
+        return std::fs::write(dir.join(format!("{hex}.route")), payload).is_ok();
+    }
+    let mut ok = true;
+    if change_primary {
+        ok &= route_mixer_app(pids, exe, None, primary_device_id);
+    }
+    let mirror_ok = crate::audio_mirror::set_external_mirrors(app_key, pids, exe, &extras);
+    ok && mirror_ok
 }
 
 #[cfg(test)]

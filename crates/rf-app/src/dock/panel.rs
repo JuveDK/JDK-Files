@@ -1135,6 +1135,7 @@ fn start_state_changed(id: PanelId, open: bool, cx: &mut App) {
 
 /// The dock ends: the panels' windows go with it.
 pub fn shutdown(cx: &mut App) {
+    rf_win::audio_mirror::stop_all();
     // the pop-ups above the icons (made when first needed) go with the dock
     super::app_menu::shutdown(cx);
     super::island_menu::shutdown(cx);
