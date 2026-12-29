@@ -598,9 +598,9 @@ pub fn in_window_menus() -> bool {
     cfg!(target_os = "linux") || std::env::var_os("RF_INWINDOW_MENU").is_some()
 }
 
-/// Whether any menu is open (toolbar buttons hide their tooltips meanwhile).
+/// Whether any menu (classic popup/in-window or radial HUD) is open.
 pub fn is_open(cx: &App) -> bool {
-    host(cx).is_some()
+    host(cx).is_some() || crate::radial_menu::is_open(cx)
 }
 
 /// Whether `view` is the menu that is open now (a menu that was replaced or closed is not).
@@ -608,9 +608,9 @@ pub fn is_showing(view: &Entity<MenuView>, cx: &App) -> bool {
     host(cx).is_some_and(|h| h.view == *view)
 }
 
-/// Whether an open menu belongs to `window`.
+/// Whether an open menu (classic or radial HUD) belongs to `window`.
 pub fn is_open_for(window: WindowId, cx: &App) -> bool {
-    host(cx).is_some_and(|h| h.main.window_id() == window)
+    host(cx).is_some_and(|h| h.main.window_id() == window) || crate::radial_menu::is_open_for(window, cx)
 }
 
 /// Runs `f` if the open menu for `window` closes without giving focus back to `window`

@@ -796,6 +796,9 @@ pub struct Workspace {
     editing_address: bool,
     /// Location shown when inline address editing started, so any navigation away refreshes the bar.
     address_edit_loc: Option<Location>,
+    /// Timestamp when inline address editing was entered, so the second click of a double-click
+    /// on the address bar preserves the full-path auto-selection instead of collapsing to a word.
+    address_edit_started: Option<Instant>,
     /// The Omnibar is in search mode (Ctrl+F / its search button) instead of showing the path.
     search_mode: bool,
     /// The search runs over every indexed drive (issue 736) instead of the tab's folder: the
@@ -2607,6 +2610,7 @@ impl Workspace {
             address,
             editing_address: false,
             address_edit_loc: None,
+            address_edit_started: None,
             search_mode: false,
             search_everywhere: false,
             frame_dark: None,
@@ -4893,6 +4897,7 @@ impl Workspace {
     fn finish_address_edit(&mut self) {
         self.editing_address = false;
         self.address_edit_loc = None;
+        self.address_edit_started = None;
         self.clear_suggestions();
     }
 
@@ -5157,12 +5162,30 @@ impl Workspace {
         };
         self.editing_address = true;
         self.address_edit_loc = Some(loc);
+        self.address_edit_started = Some(Instant::now());
         self.address.update(cx, |s, cx| {
             s.set_value(text, window, cx);
             s.focus(window, cx);
             s.select_all(window, cx);
         });
         cx.notify();
+    }
+
+    /// Windows Explorer behavior: right-clicking the address bar enters edit mode with the full
+    /// path auto-selected (or preserves an existing non-empty selection while already editing) and
+    /// opens the text context menu (Radial HUD or classic) immediately so Copy works in one click.
+    fn open_address_context_menu(&mut self, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing_address {
+            self.begin_address_edit(window, cx);
+        } else {
+            self.address.update(cx, |s, cx| {
+                s.focus(window, cx);
+                if s.selected_range().is_empty() && !s.value().is_empty() {
+                    s.select_all(window, cx);
+                }
+            });
+        }
+        crate::text_menu::show_at(&self.address, pos, window, cx);
     }
 
     // ---------- rendering ----------
@@ -7118,7 +7141,41 @@ impl Workspace {
                 }
             }))
             .when(searching && !chrome.compact, |d| d.child(Icon::new(L::Search).size(px(14.)).text_color(p.text_secondary)))
-            .child(div().flex_1().min_w_0().overflow_hidden().child(field))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                        if this.search_mode || !this.editing_address {
+                            return;
+                        }
+                        match ev.button {
+                            MouseButton::Right => {
+                                // Intercept before InputBaseState::on_mouse_down can wipe the
+                                // selection when right-clicking past the end of the selected text.
+                                cx.stop_propagation();
+                                this.open_address_context_menu(ev.position, window, cx);
+                            }
+                            MouseButton::Left
+                                if ev.click_count >= 2
+                                    && this
+                                        .address_edit_started
+                                        .is_some_and(|t| t.elapsed() <= std::time::Duration::from_millis(500)) =>
+                            {
+                                // Second click of a double-click that just entered edit mode:
+                                // keep the full path selected instead of collapsing to one word.
+                                cx.stop_propagation();
+                                this.address.update(cx, |s, cx| {
+                                    s.focus(window, cx);
+                                    s.select_all(window, cx);
+                                });
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(field),
+            )
             .children(suggestions)
             .children(chip)
             .when(!chrome.compact, |d| d.child(div().w(px(1.)).h(px(18.)).mx_1().bg(p.divider)))
@@ -7142,6 +7199,12 @@ impl Workspace {
             .when(!chrome.compact || !searching, |d| {
                 d.child(mode_btn("omni-search", L::Search, searching, "Ara  (Ctrl+F)", cx, |this, window, cx| this.enter_search(window, cx)))
             })
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                if !this.search_mode {
+                    cx.stop_propagation();
+                    this.open_address_context_menu(ev.position, window, cx);
+                }
+            }))
             .on_click(cx.listener(|this, _, window, cx| {
                 if !this.editing_address && !this.search_mode {
                     this.begin_address_edit(window, cx);
@@ -7979,9 +8042,10 @@ impl Workspace {
                             })
                             .on_drop(move |paths: &ExternalPaths, _, cx| drop_files(paths, dir.clone(), cx))
                     })
-                    // a folder of the path is a place like the sidebar's: the middle button opens it in a tab of its own and the
-                    // right one shows the same menu (issue 331)
-                    .when_some(target.path().map(Path::to_path_buf), |d, dir| {
+                    // parent folders in the path act like sidebar places (issue 331); the last
+                    // (current) segment bubbles right-click up to the omnibar so right-clicking
+                    // the current address auto-selects the full path for immediate Copy.
+                    .when_some((!last).then(|| target.path().map(Path::to_path_buf)).flatten(), |d, dir| {
                         d.on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, _: &MouseDownEvent, window, cx| {

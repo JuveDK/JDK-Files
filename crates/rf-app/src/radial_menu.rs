@@ -228,30 +228,114 @@ fn compact_label(text: &str, max_chars: usize) -> SharedString {
     SharedString::from(format!("{cut}…"))
 }
 
-struct RadialHost(Option<AnyWindowHandle>);
+#[derive(Clone, Copy)]
+enum RadialHostState {
+    Opening { origin: Option<AnyWindowHandle> },
+    Open { popup: AnyWindowHandle, origin: Option<AnyWindowHandle> },
+}
+
+struct RadialHost(Option<RadialHostState>);
 impl Global for RadialHost {}
 
-/// Whether a radial HUD menu popup is currently open.
+#[cfg(windows)]
+fn set_keep_active_look(on: bool) {
+    gpui_platform_windows::KEEP_ACTIVE_LOOK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(not(windows))]
+fn set_keep_active_look(_on: bool) {}
+
+#[cfg(windows)]
+fn front_is_ours_or_none() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: Read-only Win32 queries for the current foreground window and its owning PID.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return true;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        pid == windows::Win32::System::Threading::GetCurrentProcessId()
+    }
+}
+
+#[cfg(not(windows))]
+fn front_is_ours_or_none() -> bool {
+    true
+}
+
+/// Whether a radial HUD menu popup is currently opening or open.
 pub fn is_open(cx: &App) -> bool {
     cx.try_global::<RadialHost>().and_then(|h| h.0).is_some()
 }
 
+/// Whether an open radial HUD menu popup belongs to `window`.
+pub fn is_open_for(window: WindowId, cx: &App) -> bool {
+    cx.try_global::<RadialHost>()
+        .and_then(|h| h.0)
+        .and_then(|s| match s {
+            RadialHostState::Opening { origin } | RadialHostState::Open { origin, .. } => origin,
+        })
+        .is_some_and(|h| h.window_id() == window)
+}
+
 /// Immediately closes and removes any currently open radial HUD menu popup.
 pub fn close(cx: &mut App) {
-    let handle = cx.try_global::<RadialHost>().and_then(|h| h.0);
+    let state = cx.try_global::<RadialHost>().and_then(|h| h.0);
     cx.set_global(RadialHost(None));
-    if let Some(h) = handle {
+    if !crate::fluent_menu::is_open(cx) {
+        set_keep_active_look(false);
+    }
+    if let Some(RadialHostState::Open { popup, .. }) = state {
         cx.defer(move |cx| {
-            let _ = h.update(cx, |_, window, _| window.remove_window());
+            let _ = popup.update(cx, |_, window, _| window.remove_window());
         });
     }
 }
 
 fn close_if_same(target: WindowId, cx: &mut App) {
     let current = cx.try_global::<RadialHost>().and_then(|h| h.0);
-    if current.is_some_and(|h| h.window_id() == target) {
+    if matches!(current, Some(RadialHostState::Open { popup, .. }) if popup.window_id() == target) {
         cx.set_global(RadialHost(None));
+        if !crate::fluent_menu::is_open(cx) {
+            set_keep_active_look(false);
+        }
     }
+}
+
+fn finish_close(
+    target: WindowId,
+    origin: Option<AnyWindowHandle>,
+    restore_before: Option<Vec<WindowId>>,
+    cx: &mut App,
+) {
+    close_if_same(target, cx);
+    let (Some(origin), Some(before)) = (origin, restore_before) else {
+        return;
+    };
+    // Two-step defer: runs after deferred `OnWindow` actions (e.g. Copy, OpenInNewWindow) have
+    // executed so we never steal focus back from a newly opened window or submenu.
+    cx.defer(move |cx| {
+        cx.defer(move |cx| {
+            if crate::fluent_menu::is_open(cx) || !front_is_ours_or_none() {
+                return;
+            }
+            let now: Vec<WindowId> = cx.windows().into_iter().map(|w| w.window_id()).collect();
+            if now.iter().any(|id| !before.contains(id)) {
+                return;
+            }
+            let hwnd = origin
+                .update(cx, |_, window, _| {
+                    window.refresh();
+                    crate::look::window::hwnd_of(window)
+                })
+                .unwrap_or(0);
+            if hwnd != 0 {
+                cx.spawn(async move |_| rf_win::window::bring_to_front_quietly(hwnd)).detach();
+            }
+        });
+    });
 }
 
 /// Converts a [`fluent_menu::Menu`] into radial entries applying user filters (`radial_show_quick`,
@@ -618,6 +702,14 @@ fn open_popup(
         ..Default::default()
     };
 
+    // Mark the radial host as opening BEFORE `open_window_sync`, so synchronous blur events on
+    // the originating window (e.g. address bar / rename inputs) see `fluent_menu::is_open == true`
+    // and keep their edit mode and text selection alive.
+    cx.set_global(RadialHost(Some(RadialHostState::Opening { origin: origin_window })));
+    if origin_window.is_some() {
+        set_keep_active_look(true);
+    }
+
     let opened = cx.open_window_sync(opts, move |window, cx| {
         #[cfg(windows)]
         {
@@ -652,10 +744,17 @@ fn open_popup(
 
     match opened {
         Ok(handle) => {
-            cx.set_global(RadialHost(Some(handle.into())));
+            cx.set_global(RadialHost(Some(RadialHostState::Open {
+                popup: handle.into(),
+                origin: origin_window,
+            })));
             true
         }
         Err(e) => {
+            cx.set_global(RadialHost(None));
+            if !crate::fluent_menu::is_open(cx) {
+                set_keep_active_look(false);
+            }
             log::warn!("radial_menu: failed to open HUD popup: {e:#}");
             false
         }
@@ -677,6 +776,7 @@ struct RadialMenuView {
     closing: Option<Instant>,
     focus: FocusHandle,
     origin_window: Option<AnyWindowHandle>,
+    restore_origin_on_close: Option<Vec<WindowId>>,
     fallback_list: Option<Rc<dyn Fn(&mut App)>>,
     _activation_sub: Subscription,
 }
@@ -719,6 +819,7 @@ impl RadialMenuView {
             closing: None,
             focus,
             origin_window,
+            restore_origin_on_close: None,
             fallback_list,
             _activation_sub,
         }
@@ -730,13 +831,23 @@ impl RadialMenuView {
         }
         let anim_on = crate::settings::animations() && self.cfg.anim != RadialAnim::Off;
         if !anim_on {
-            close_if_same(window.window_handle().window_id(), cx);
+            let wid = window.window_handle().window_id();
+            let origin = self.origin_window;
+            let restore = self.restore_origin_on_close.take();
             window.remove_window();
+            cx.defer(move |cx| finish_close(wid, origin, restore, cx));
             return;
         }
         self.closing = Some(Instant::now());
         self.hovered = HitResult::Outside;
         cx.notify();
+    }
+
+    fn begin_close_restoring(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restore_origin_on_close.is_none() {
+            self.restore_origin_on_close = Some(cx.windows().into_iter().map(|w| w.window_id()).collect());
+        }
+        self.begin_close(window, cx);
     }
 
     fn set_page(&mut self, title: SharedString, entries: Vec<RadialEntry>, cx: &mut Context<Self>) {
@@ -781,15 +892,18 @@ impl RadialMenuView {
             }
             RadialAction::OnWindow(run) => {
                 let origin = self.origin_window;
-                self.begin_close(window, cx);
+                self.begin_close_restoring(window, cx);
                 if let Some(h) = origin {
                     cx.defer(move |cx| {
-                        let _ = h.update(cx, |_, w, cx| run(w, cx));
+                        let _ = h.update(cx, |_, w, cx| {
+                            run(w, cx);
+                            w.refresh();
+                        });
                     });
                 }
             }
             RadialAction::DemoNoop => {
-                self.begin_close(window, cx);
+                self.begin_close_restoring(window, cx);
             }
         }
     }
@@ -803,7 +917,7 @@ impl RadialMenuView {
                 if let Some((prev_title, prev_entries)) = self.stack.pop() {
                     self.set_page(prev_title, prev_entries, cx);
                 } else {
-                    self.begin_close(window, cx);
+                    self.begin_close_restoring(window, cx);
                 }
             }
             HitResult::Outside => self.begin_close(window, cx),
@@ -829,7 +943,9 @@ impl Render for RadialMenuView {
             let elapsed = closed_at.elapsed().as_secs_f32() * 1000.0;
             if !animate || elapsed >= close_dur {
                 let wid = window.window_handle().window_id();
-                cx.defer(move |cx| close_if_same(wid, cx));
+                let origin = self.origin_window;
+                let restore = self.restore_origin_on_close.take();
+                cx.defer(move |cx| finish_close(wid, origin, restore, cx));
                 window.remove_window();
                 return div().id("jdk-radial-hud-closed").size_full();
             }
@@ -951,7 +1067,7 @@ impl Render for RadialMenuView {
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
-                    this.begin_close(window, cx);
+                    this.begin_close_restoring(window, cx);
                 }
             }))
             .child(hud_canvas);
