@@ -7812,6 +7812,7 @@ dependencies = [
  "filmcraft-time",
  "rayon",
  "rf-convert",
+ "rf-core",
  "ureq",
  "windows",
 ]
