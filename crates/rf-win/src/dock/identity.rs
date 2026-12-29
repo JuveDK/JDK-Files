@@ -306,9 +306,7 @@ mod tests {
         let facts = |target: &str, id: Option<&str>| LinkFacts {
             target: PathBuf::from(target),
             aumid: id.map(String::from),
-            args: String::new(),
-            icon_file: String::new(),
-            icon_index: 0,
+            ..Default::default()
         };
         let read = |p: &std::path::Path| match p.file_name().and_then(|n| n.to_str()) {
             Some("qq.lnk") => Some(facts(r"C:\Program Files\Tencent\QQNT\QQ.exe", Some("QQ"))),

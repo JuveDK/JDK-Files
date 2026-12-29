@@ -22,14 +22,12 @@ use gpui_kit::assets::IconName as L;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use rf_win::apps::App as AppEntry;
 use rf_win::dock::banner_snap::{self, BannerAnchor, BannerEdge, MAX_VISIBLE_BANNERS};
 use rf_win::dock::lang_hint as monitor_lookup;
 use rf_win::dock::layout::Rect;
 use rf_win::dock::panel as geo;
-use rf_win::dock::startapps;
+use rf_win::toasts::activate::{self as toast_activate, ToastTarget};
 use rf_win::toasts::banner::{self, BannerEvent, BannerWatch, IncomingBanner};
-use rf_win::toasts::xml_actions::ToastAction;
 
 use super::host;
 use super::look::{self, Tint};
@@ -595,7 +593,7 @@ fn measure_banner_size(item: &IncomingBanner, max_work_h: f32) -> (f32, f32) {
     if body_lines > 0 {
         h += (body_lines as f32) * BODY_LINE_H + 8.0;
     }
-    if !item.links.actions.is_empty() {
+    if !item.links.actions.is_empty() || !item.links.foreground_actions.is_empty() {
         h += ACTIONS_H + 6.0;
     }
     let max_h = (max_work_h - 48.0).clamp(260.0, 480.0);
@@ -851,30 +849,20 @@ fn dismiss_one(slot: usize, id: u32, cx: &mut App) {
 fn open_protocol_uri(uri: String) {
     rf_win::look::win::allow_any_foreground();
     std::thread::spawn(move || {
-        let ok = rf_win::sta::call(Duration::from_secs(15), move || rf_win::shell::open(std::path::Path::new(&uri))).and_then(Result::ok);
-        if ok.is_none() {
-            log::warn!("notifications (banner): protocol action could not be opened");
-        }
+        let _ = toast_activate::open_protocol_uri(uri);
     });
 }
 
-fn open_banner_target(slot: usize, app_id: String, app_name: String, launch_uri: Option<String>, cx: &mut App) {
-    if let Some(uri) = launch_uri {
-        open_protocol_uri(uri);
-        release_slots(&[slot], cx);
-        reflow_and_fill(cx);
-        return;
-    }
-    if !app_id.trim().is_empty() {
-        let app = AppEntry { name: app_name, id: app_id };
+fn open_banner_target(slot: usize, target: ToastTarget, cx: &mut App) {
+    if target.launch_uri.is_some()
+        || target.launch_args.is_some()
+        || target.action_args.is_some()
+        || !target.app_id.trim().is_empty()
+    {
+        rf_win::look::win::allow_any_foreground();
         cx.background_executor()
             .spawn(async move {
-                let groups = rf_win::dock::identity::running_groups();
-                if let Some(hwnd) = groups.iter().find(|(id, _)| id.eq_ignore_ascii_case(&app.id)).and_then(|(_, ws)| ws.first()).map(|w| w.hwnd) {
-                    rf_win::dock::launch::activate(hwnd);
-                } else {
-                    let _ = startapps::launch(&app);
-                }
+                let _ = toast_activate::activate_toast(target);
             })
             .detach();
     }
@@ -1110,14 +1098,36 @@ impl Render for BannerView {
         let app_name = if item.toast.app.trim().is_empty() { t!("Bildirim").to_string() } else { item.toast.app.clone() };
         let title = item.toast.title.clone();
         let body = rf_win::toasts::body_lines(&item.toast.body);
-        let launch_uri = item.links.launch_uri.clone();
-        let actions: Vec<ToastAction> = item.links.actions.clone();
+        let base_target = ToastTarget {
+            app_id,
+            app_name: app_name.clone(),
+            title: item.toast.title.clone(),
+            body: item.toast.body.clone(),
+            launch_uri: item.links.launch_uri.clone(),
+            launch_args: item.links.launch_args.clone(),
+            action_args: None,
+        };
+        enum BannerChip {
+            Protocol { label: String, uri: String },
+            Foreground { label: String, args: String },
+        }
+        let mut chips: Vec<BannerChip> = item
+            .links
+            .actions
+            .into_iter()
+            .map(|a| BannerChip::Protocol { label: a.label, uri: a.protocol_uri })
+            .collect();
+        let rem = 3usize.saturating_sub(chips.len());
+        chips.extend(
+            item.links
+                .foreground_actions
+                .into_iter()
+                .take(rem)
+                .map(|fg| BannerChip::Foreground { label: fg.label, args: fg.arguments }),
+        );
         let dragging = self.dragging;
         let snap_label = edge_label(self.snap_edge);
-
-        let app_for_click = app_id.clone();
-        let name_for_click = app_name.clone();
-        let uri_for_click = launch_uri.clone();
+        let click_target = base_target.clone();
 
         v_flex()
             .id(("notif-banner-root", slot))
@@ -1139,7 +1149,7 @@ impl Render for BannerView {
             })
             .on_click(move |_, _, cx| {
                 if !banner::is_alt_down() && !cx.try_global::<BannerHost>().is_some_and(|h| h.dragging_slot.is_some()) {
-                    open_banner_target(slot, app_for_click.clone(), name_for_click.clone(), uri_for_click.clone(), cx);
+                    open_banner_target(slot, click_target.clone(), cx);
                 }
             })
             .child(
@@ -1193,7 +1203,7 @@ impl Render for BannerView {
                         .child(body),
                 )
             })
-            .when(!actions.is_empty(), |d| {
+            .when(!chips.is_empty(), |d| {
                 d.child(
                     h_flex()
                         .w_full()
@@ -1201,8 +1211,11 @@ impl Render for BannerView {
                         .flex_wrap()
                         .pt(px(2.))
                         .gap(px(6.))
-                        .children(actions.into_iter().enumerate().map(move |(idx, act)| {
-                            let uri = act.protocol_uri.clone();
+                        .children(chips.into_iter().enumerate().map(move |(idx, chip)| {
+                            let label = match &chip {
+                                BannerChip::Protocol { label, .. } | BannerChip::Foreground { label, .. } => label.clone(),
+                            };
+                            let chip_target = base_target.clone();
                             div()
                                 .id(("banner-action", slot * 16 + idx))
                                 .h(px(24.))
@@ -1218,13 +1231,22 @@ impl Render for BannerView {
                                 .text_color(text_main)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(btn_hover))
-                                .child(act.label)
+                                .child(label)
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
-                                    open_protocol_uri(uri.clone());
-                                    release_slots(&[slot], cx);
-                                    reflow_and_fill(cx);
+                                    match &chip {
+                                        BannerChip::Protocol { uri, .. } => {
+                                            open_protocol_uri(uri.clone());
+                                            release_slots(&[slot], cx);
+                                            reflow_and_fill(cx);
+                                        }
+                                        BannerChip::Foreground { args, .. } => {
+                                            let mut target = chip_target.clone();
+                                            target.action_args = Some(args.clone());
+                                            open_banner_target(slot, target, cx);
+                                        }
+                                    }
                                 })
                         })),
                 )

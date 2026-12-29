@@ -148,6 +148,7 @@ fn link_app_id(link: &windows::Win32::UI::Shell::IShellLinkW) -> Option<String> 
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
     use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
     use windows::core::Interface;
+    // SAFETY: `link` is a valid COM `IShellLinkW` and `PropVariantToStringAlloc` output is freed with `CoTaskMemFree`.
     unsafe {
         let store: IPropertyStore = link.cast().ok()?;
         let v = store.GetValue(&PKEY_AppUserModel_ID).ok()?;
@@ -155,6 +156,28 @@ fn link_app_id(link: &windows::Win32::UI::Shell::IShellLinkW) -> Option<String> 
         let s = p.to_string().ok();
         windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
         s.filter(|s| !s.is_empty())
+    }
+}
+
+/// The `System.AppUserModel.ToastActivatorCLSID` (`{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}`, PID 26)
+/// a shortcut carries for Windows toast COM activation.
+fn link_toast_activator_clsid(link: &windows::Win32::UI::Shell::IShellLinkW) -> Option<String> {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    use windows::core::{GUID, Interface};
+    const PKEY_TOAST_ACTIVATOR_CLSID: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+        pid: 26,
+    };
+    // SAFETY: `link` is a valid COM `IShellLinkW` and `PropVariantToStringAlloc` output is freed with `CoTaskMemFree`.
+    unsafe {
+        let store: IPropertyStore = link.cast().ok()?;
+        let v = store.GetValue(&PKEY_TOAST_ACTIVATOR_CLSID).ok()?;
+        let p = PropVariantToStringAlloc(&v).ok()?;
+        let s = p.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+        s.filter(|s| !s.trim().is_empty())
     }
 }
 
@@ -186,11 +209,12 @@ pub fn expand_vars(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
     out
 }
 
-/// What a shortcut says: its target, its AppUserModelID, its arguments and its icon location.
+/// What a shortcut says: its target, its AppUserModelID, its ToastActivatorCLSID, its arguments and its icon location.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct LinkFacts {
     pub target: PathBuf,
     pub aumid: Option<String>,
+    pub toast_activator_clsid: Option<String>,
     pub args: String,
     /// The icon location with `%variables%` expanded; empty when the shortcut names none.
     pub icon_file: String,
@@ -220,7 +244,14 @@ pub(crate) fn read_link(path: &Path) -> Option<LinkFacts> {
         let _ = link.GetIconLocation(&mut buf, &mut icon_index);
         // a shortcut keeps its icon location with %variables% unexpanded (Task Manager's is `%windir%\system32\Taskmgr.exe`)
         let icon_file = expand_vars(&crate::wide::from_wide(&buf), |n| std::env::var(n).ok());
-        Some(LinkFacts { target, aumid: link_app_id(&link), args, icon_file, icon_index })
+        Some(LinkFacts {
+            target,
+            aumid: link_app_id(&link),
+            toast_activator_clsid: link_toast_activator_clsid(&link),
+            args,
+            icon_file,
+            icon_index,
+        })
     }
 }
 

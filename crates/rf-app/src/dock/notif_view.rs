@@ -36,11 +36,10 @@ use gpui_kit::assets::IconName as L;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use rf_win::apps::App as AppEntry;
 use rf_win::dock::IconSource;
 use rf_win::dock::clock;
 use rf_win::dock::panel::{self as geo, CloseCause};
-use rf_win::dock::startapps;
+use rf_win::toasts::activate::{self as toast_activate, ToastTarget};
 use rf_win::toasts::listener::{self, Watch};
 use rf_win::toasts::{self, Access, Group, Snapshot, Toast};
 
@@ -316,7 +315,8 @@ impl NotifView {
         self.shown && !self.closing
     }
 
-    /// Starts the program of a notification and puts the panel away.
+    /// Activates the exact notification target (COM `INotificationActivationCallback` / UWP launch args /
+    /// smart multi-window title matching / app launch fallback) and puts the panel away.
     fn open_app(&mut self, id: u32, cx: &mut Context<Self>) {
         if !self.live_now() {
             return;
@@ -329,19 +329,18 @@ impl NotifView {
         if t.app_id.trim().is_empty() {
             return;
         }
-        let app = AppEntry { name: t.app.clone(), id: t.app_id.clone() };
+        let target = ToastTarget {
+            app_id: t.app_id.clone(),
+            app_name: t.app.clone(),
+            title: t.title.clone(),
+            body: t.body.clone(),
+            ..Default::default()
+        };
         self.closing = true;
+        rf_win::look::win::allow_any_foreground();
         cx.background_executor()
             .spawn(async move {
-                // A program that is running comes to the front instead of being started again: started again, Chrome opened a new
-                // tab for every notification clicked (Discord, 2026-12-14). The notification's own action (the page it is about) is
-                // the program's to run, and Windows offers no way to run it from another program's list.
-                let groups = rf_win::dock::identity::running_groups();
-                if let Some(hwnd) = window_of(&groups, &app.id) {
-                    rf_win::dock::launch::activate(hwnd);
-                } else if let Err(e) = startapps::launch(&app) {
-                    log::debug!("notifications: a program could not be started: {e:#}");
-                }
+                let _ = toast_activate::activate_toast(target);
             })
             .detach();
         cx.defer(|cx| super::panel::close(CloseCause::Chosen, cx));
@@ -841,10 +840,12 @@ impl Render for NotifView {
     }
 }
 
-/// The window to bring forward for a notification of `app_id`: the first (frontmost) window of the running app with that id.
+/// The window to bring forward for a notification of `app_id` (kept for unit tests; live clicks go
+/// through `rf_win::toasts::activate::activate_toast`).
+#[cfg(test)]
 fn window_of(groups: &[(String, Vec<rf_win::tasklist::Task>)], app_id: &str) -> Option<isize> {
-    let id = app_id.trim();
-    groups.iter().find(|(g, _)| g.eq_ignore_ascii_case(id)).and_then(|(_, tasks)| tasks.first()).map(|t| t.hwnd)
+    let target = ToastTarget { app_id: app_id.into(), ..Default::default() };
+    toast_activate::best_matching_window(groups, &target)
 }
 
 #[cfg(test)]
