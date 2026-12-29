@@ -209,7 +209,72 @@ fn map_channels(src: &[f32], from: usize, to: usize) -> Vec<f32> {
     out
 }
 
+#[cfg(windows)]
+struct ClockMmcssGuard {
+    dll: windows::Win32::Foundation::HMODULE,
+    handle: windows::Win32::Foundation::HANDLE,
+    revert: Option<unsafe extern "system" fn(windows::Win32::Foundation::HANDLE) -> windows::core::BOOL>,
+}
+
+#[cfg(windows)]
+impl ClockMmcssGuard {
+    fn enter_pro_audio() -> Option<Self> {
+        use windows::Win32::Foundation::FreeLibrary;
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        use windows::core::{PCSTR, PCWSTR};
+
+        // SAFETY: Raises audio feeder thread priority and joins Windows MMCSS "Pro Audio" task.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            let dll_name: Vec<u16> = "avrt.dll\0".encode_utf16().collect();
+            let dll = LoadLibraryW(PCWSTR(dll_name.as_ptr())).ok()?;
+            let set_sym = GetProcAddress(dll, PCSTR(c"AvSetMmThreadCharacteristicsW".as_ptr() as *const u8));
+            let rev_sym = GetProcAddress(dll, PCSTR(c"AvRevertMmThreadCharacteristics".as_ptr() as *const u8));
+            let Some(set_raw) = set_sym else {
+                let _ = FreeLibrary(dll);
+                return None;
+            };
+            let set_ptr = set_raw as *const ();
+            if set_ptr.is_null() {
+                let _ = FreeLibrary(dll);
+                return None;
+            }
+            type SetFn = unsafe extern "system" fn(PCWSTR, *mut u32) -> windows::Win32::Foundation::HANDLE;
+            type RevFn = unsafe extern "system" fn(windows::Win32::Foundation::HANDLE) -> windows::core::BOOL;
+            let set_fn: SetFn = std::mem::transmute(set_ptr);
+            let revert: Option<RevFn> = rev_sym.and_then(|p| {
+                let rp = p as *const ();
+                (!rp.is_null()).then(|| std::mem::transmute(rp))
+            });
+            let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+            let mut idx = 0u32;
+            let handle = set_fn(PCWSTR(task.as_ptr()), &mut idx);
+            if handle.is_invalid() || handle.0.is_null() {
+                let _ = FreeLibrary(dll);
+                return None;
+            }
+            Some(Self { dll, handle, revert })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ClockMmcssGuard {
+    fn drop(&mut self) {
+        // SAFETY: Reverts acquired MMCSS handle and unloads `avrt.dll`.
+        unsafe {
+            if let Some(rev) = self.revert {
+                let _ = rev(self.handle);
+            }
+            let _ = windows::Win32::Foundation::FreeLibrary(self.dll);
+        }
+    }
+}
+
 fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
+    #[cfg(windows)]
+    let _mmcss = ClockMmcssGuard::enter_pro_audio();
     let audio_channels = media.info().audio().map(|a| a.channels as usize);
     let mut rate = sink.sample_rate();
     let mut out_ch = sink.channels() as usize;

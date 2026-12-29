@@ -1,4 +1,5 @@
-//! Ses çıkışı: WASAPI (paylaşımlı mod) ve testler için sessiz, gerçek zamanlı ilerleyen `NullSink`.
+//! Ses çıkışı: WASAPI (paylaşımlı mod, AVX2 DSP + ayrı olay güdümlü çoklu çıkış aynaları)
+//! ve testler için sessiz, gerçek zamanlı ilerleyen `NullSink`.
 
 use std::time::Instant;
 
@@ -105,28 +106,52 @@ pub fn wasapi_sink_named(_display_name: Option<&str>, _device_id: Option<&str>) 
 mod wasapi {
     use super::AudioSink;
     use anyhow::Context;
+    use rf_core::audio_dsp::{
+        AsrcResampler, SpscConsumer, SpscProducer, apply_ramp_interleaved, expand_stereo_to_channels, scale_f32_into,
+        stereo_ring,
+    };
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::Media::Audio::{
-        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient,
-        IAudioClock, IAudioRenderClient, IAudioSessionControl, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioClock,
+        IAudioRenderClient, IAudioSessionControl, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
         WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
     };
     use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
-    use windows::core::{GUID, PCWSTR};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::Threading::{
+        CreateEventW, GetCurrentThread, SetEvent, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL, WaitForMultipleObjects,
+    };
+    use windows::core::{GUID, PCSTR, PCWSTR};
 
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
-    /// Low-latency shared buffer duration (100 ns units): 30 ms for tight multi-peripheral sync.
-    const BUFFER_HNS: i64 = 300_000;
-    const MIRROR_MAX_QUEUED_MS: u32 = 24;
+    /// Healthy primary shared buffer duration (80 ms): immune to decoder/OS scheduling jitter.
+    const BUFFER_HNS: i64 = 800_000;
+    /// Event-driven secondary mirror render buffer (40 ms).
+    const MIRROR_BUFFER_HNS: i64 = 400_000;
+    /// Steady-state ASRC target fill for secondary mirrors (24 ms).
+    const MIRROR_ASRC_TARGET_MS: u32 = 24;
+    /// Lock-free SPSC ring buffer capacity for each secondary mirror (~341 ms at 48 kHz).
+    const MIRROR_RING_FRAMES: usize = 16_384;
     /// Marker written into `GUID::data3` for internal mirror outputs so the mixer hides duplicates.
     const MIRROR_SESSION_MARKER: u16 = 0x4A4D;
     const ROUTE_POLL_EVERY: Duration = Duration::from_millis(200);
 
     static SESSION_SEQ: AtomicU32 = AtomicU32::new(1);
 
-    fn wide(s: &str) -> Vec<u16> {
+    #[derive(Clone, Copy)]
+    struct PlayerEventHandle(HANDLE);
+    // SAFETY: Win32 Event `HANDLE`s are kernel objects safe to signal/wait across threads.
+    unsafe impl Send for PlayerEventHandle {}
+    // SAFETY: Win32 Event `HANDLE`s are kernel objects safe to signal/wait across threads.
+    unsafe impl Sync for PlayerEventHandle {}
+
+    fn player_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
@@ -158,6 +183,87 @@ mod wasapi {
         std::env::temp_dir().join("jdkfiles-audio-routes").join(format!("{}.route", guid_hex(g)))
     }
 
+    fn fade_frames_for(rate: u32) -> usize {
+        ((u64::from(rate.max(8_000)) * 5) / 1000).max(32) as usize
+    }
+
+    struct PlayerComMta(bool);
+    impl PlayerComMta {
+        fn enter() -> Self {
+            // SAFETY: Initializes COM MTA once per thread, balanced by `CoUninitialize` on drop iff `is_ok()`.
+            Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() })
+        }
+    }
+    impl Drop for PlayerComMta {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: Matches successful `CoInitializeEx` on this thread.
+                unsafe { windows::Win32::System::Com::CoUninitialize() };
+            }
+        }
+    }
+
+    fn ensure_com() {
+        thread_local! {
+            static COM_MTA: PlayerComMta = PlayerComMta::enter();
+        }
+        COM_MTA.with(|_| {});
+    }
+
+    struct PlayerMmcssGuard {
+        dll: windows::Win32::Foundation::HMODULE,
+        handle: HANDLE,
+        revert: Option<unsafe extern "system" fn(HANDLE) -> windows::core::BOOL>,
+    }
+
+    impl PlayerMmcssGuard {
+        fn enter_pro_audio() -> Option<Self> {
+            let dll_name: Vec<u16> = "avrt.dll\0".encode_utf16().collect();
+            // SAFETY: Dynamically resolves MMCSS entry points from Windows system `avrt.dll`.
+            unsafe {
+                let dll = LoadLibraryW(PCWSTR(dll_name.as_ptr())).ok()?;
+                let set_sym = GetProcAddress(dll, PCSTR(c"AvSetMmThreadCharacteristicsW".as_ptr() as *const u8));
+                let rev_sym = GetProcAddress(dll, PCSTR(c"AvRevertMmThreadCharacteristics".as_ptr() as *const u8));
+                let Some(set_raw) = set_sym else {
+                    let _ = FreeLibrary(dll);
+                    return None;
+                };
+                let set_ptr = set_raw as *const ();
+                if set_ptr.is_null() {
+                    let _ = FreeLibrary(dll);
+                    return None;
+                }
+                type SetFn = unsafe extern "system" fn(PCWSTR, *mut u32) -> HANDLE;
+                type RevFn = unsafe extern "system" fn(HANDLE) -> windows::core::BOOL;
+                let set_fn: SetFn = std::mem::transmute(set_ptr);
+                let revert: Option<RevFn> = rev_sym.and_then(|p| {
+                    let rp = p as *const ();
+                    (!rp.is_null()).then(|| std::mem::transmute(rp))
+                });
+                let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+                let mut idx = 0u32;
+                let handle = set_fn(PCWSTR(task.as_ptr()), &mut idx);
+                if handle.is_invalid() || handle.0.is_null() {
+                    let _ = FreeLibrary(dll);
+                    return None;
+                }
+                Some(Self { dll, handle, revert })
+            }
+        }
+    }
+
+    impl Drop for PlayerMmcssGuard {
+        fn drop(&mut self) {
+            // SAFETY: Reverts acquired MMCSS task and releases `avrt.dll`.
+            unsafe {
+                if let Some(rev) = self.revert {
+                    let _ = rev(self.handle);
+                }
+                let _ = FreeLibrary(self.dll);
+            }
+        }
+    }
+
     struct OpenClient {
         client: IAudioClient,
         render: IAudioRenderClient,
@@ -168,166 +274,334 @@ mod wasapi {
         channels: u16,
     }
 
-    struct MirrorOut {
-        device_id: String,
-        client: IAudioClient,
-        render: IAudioRenderClient,
-        buffer_frames: u32,
-        rate: u32,
-        channels: u16,
-        started: bool,
-        resample_phase: f64,
-        prev_frame: [f32; 2],
-        scratch: Vec<f32>,
+    struct MirrorControl {
+        stop: AtomicBool,
+        paused: AtomicBool,
+        clear_req: AtomicBool,
+        session_vol_bits: AtomicU32,
+        session_muted: AtomicBool,
     }
 
-    impl MirrorOut {
-        fn open(device_id: &str, guid: GUID, vol_mute: Option<(f32, bool)>) -> Option<Self> {
-            let open = open_client(Some(device_id), Some(&guid), None).ok()?;
-            if let Some((vol, muted)) = vol_mute {
-                // SAFETY: COM MTA is active; applies primary session volume/mute to mirrored sink.
-                unsafe {
-                    if let Ok(v) = open.client.GetService::<ISimpleAudioVolume>() {
-                        let _ = v.SetMasterVolume(vol, std::ptr::null());
-                        let _ = v.SetMute(muted, std::ptr::null());
+    /// Lock-free secondary output hub driven by a single event-driven `Pro Audio` WASAPI thread
+    /// servicing all secondary peripherals via `WaitForMultipleObjects`, each with its own
+    /// SPSC ring buffer and AVX2/FMA 4-point Hermite ASRC synchronizer.
+    struct MirrorHub {
+        device_ids: Vec<String>,
+        src_rate: u32,
+        producers: Vec<SpscProducer>,
+        ctrl: Arc<MirrorControl>,
+        stop_event: PlayerEventHandle,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl MirrorHub {
+        fn open(
+            device_ids: Vec<String>,
+            primary_guid: GUID,
+            src_rate: u32,
+            paused: bool,
+            vol_mute: Option<(f32, bool)>,
+        ) -> Option<Self> {
+            if device_ids.is_empty() {
+                return None;
+            }
+            // SAFETY: Creates a manual-reset stop event owned by `MirrorHub` and closed in `Drop`.
+            let ev = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?;
+            let (vol, muted) = vol_mute.unwrap_or((1.0, false));
+            let ctrl = Arc::new(MirrorControl {
+                stop: AtomicBool::new(false),
+                paused: AtomicBool::new(paused),
+                clear_req: AtomicBool::new(false),
+                session_vol_bits: AtomicU32::new(vol.clamp(0.0, 1.0).to_bits()),
+                session_muted: AtomicBool::new(muted),
+            });
+            let stored_ids = device_ids.clone();
+            let mut producers = Vec::with_capacity(device_ids.len());
+            let mut targets = Vec::with_capacity(device_ids.len());
+            for (idx, dev_id) in device_ids.into_iter().enumerate() {
+                let (prod, cons) = stereo_ring(MIRROR_RING_FRAMES);
+                producers.push(prod);
+                targets.push((dev_id, mirror_guid_for(primary_guid, idx as u16), cons));
+            }
+            let ctrl_bg = Arc::clone(&ctrl);
+            let stop_handle = PlayerEventHandle(ev);
+            let handle = thread::Builder::new()
+                .name("jdk-player-mirror".into())
+                .spawn(move || run_player_mirror_hub(targets, src_rate, ctrl_bg, stop_handle))
+                .ok();
+            match handle {
+                Some(t) => Some(Self {
+                    device_ids: stored_ids,
+                    src_rate,
+                    producers,
+                    ctrl,
+                    stop_event: stop_handle,
+                    thread: Some(t),
+                }),
+                None => {
+                    // SAFETY: Thread spawn failed; no worker references `ev`.
+                    unsafe {
+                        let _ = CloseHandle(ev);
                     }
+                    None
                 }
             }
-            Some(Self {
-                device_id: device_id.to_owned(),
-                client: open.client,
-                render: open.render,
-                buffer_frames: open.buffer_frames,
-                rate: open.rate,
-                channels: open.channels,
-                started: false,
-                resample_phase: 0.0,
-                prev_frame: [0.0; 2],
-                scratch: Vec::with_capacity(4096),
-            })
         }
 
-        fn write_from(&mut self, src: &[f32], src_rate: u32, src_ch: usize, volume: f32, paused: bool) {
-            if src_ch == 0 {
-                return;
+        fn push_frames(&mut self, src: &[f32], src_ch: usize, volume: f32) {
+            for p in &mut self.producers {
+                let _ = p.push_interleaved(src, src_ch, volume);
             }
-            let src_frames = src.len() / src_ch;
-            if src_frames == 0 {
-                return;
-            }
-            // SAFETY: COM MTA is active; owned `IAudioClient` and `IAudioRenderClient`.
-            unsafe {
-                let padding = self.client.GetCurrentPadding().unwrap_or(self.buffer_frames);
-                let max_q = (self.rate * MIRROR_MAX_QUEUED_MS / 1000).min(self.buffer_frames.saturating_sub(1).max(1));
-                if padding >= max_q {
-                    if !self.started && !paused {
-                        let _ = self.client.Start();
-                        self.started = true;
-                    }
-                    return;
-                }
-                let room = self.buffer_frames.saturating_sub(padding) as usize;
-                let dst_ch = self.channels as usize;
-                let out_frames = resample_mirror(src, src_frames, src_rate, src_ch, self.rate, dst_ch, volume, &mut self.resample_phase, &mut self.prev_frame, &mut self.scratch);
-                let n = out_frames.min(room);
-                if n == 0 {
-                    return;
-                }
-                if let Ok(ptr) = self.render.GetBuffer(n as u32) {
-                    let count = n * dst_ch;
-                    let dst = std::slice::from_raw_parts_mut(ptr as *mut f32, count);
-                    dst.copy_from_slice(&self.scratch[..count]);
-                    let _ = self.render.ReleaseBuffer(n as u32, 0);
-                    if !self.started && !paused {
-                        let _ = self.client.Start();
-                        self.started = true;
-                    }
-                }
-            }
+        }
+
+        fn set_paused(&self, on: bool) {
+            self.ctrl.paused.store(on, Ordering::Release);
+        }
+
+        fn request_flush(&self) {
+            self.ctrl.clear_req.store(true, Ordering::Release);
         }
 
         fn sync_session_level(&self, vol: f32, muted: bool) {
-            // SAFETY: COM MTA is active on the audio thread.
+            self.ctrl.session_vol_bits.store(vol.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+            self.ctrl.session_muted.store(muted, Ordering::Release);
+        }
+    }
+
+    impl Drop for MirrorHub {
+        fn drop(&mut self) {
+            self.ctrl.stop.store(true, Ordering::Release);
+            // SAFETY: Wakes the mirror render hub thread immediately and closes event handle after join.
             unsafe {
-                if let Ok(v) = self.client.GetService::<ISimpleAudioVolume>() {
-                    let _ = v.SetMasterVolume(vol, std::ptr::null());
-                    let _ = v.SetMute(muted, std::ptr::null());
-                }
+                let _ = SetEvent(self.stop_event.0);
+            }
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+            // SAFETY: Mirror hub thread has exited and no longer accesses `stop_event`.
+            unsafe {
+                let _ = CloseHandle(self.stop_event.0);
             }
         }
     }
 
-    impl Drop for MirrorOut {
+    struct MirrorRenderStream {
+        client: IAudioClient,
+        render: IAudioRenderClient,
+        session_vol: Option<ISimpleAudioVolume>,
+        event: HANDLE,
+        buffer_frames: u32,
+        rate: u32,
+        channels: u16,
+    }
+
+    impl MirrorRenderStream {
+        fn connect(device_id: &str, guid: &GUID) -> Option<Self> {
+            // SAFETY: COM MTA is active on the mirror render thread; all handles freed on error or Drop.
+            unsafe {
+                let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+                let w = player_wide(device_id);
+                let dev = en.GetDevice(PCWSTR(w.as_ptr())).ok()?;
+                let event = CreateEventW(None, false, false, PCWSTR::null()).ok()?;
+                let mut client: IAudioClient = match dev.Activate(CLSCTX_ALL, None) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        let _ = CloseHandle(event);
+                        return None;
+                    }
+                };
+                let Ok(mix) = client.GetMixFormat() else {
+                    let _ = CloseHandle(event);
+                    return None;
+                };
+                let wf = *mix;
+                let rate = wf.nSamplesPerSec.clamp(8_000, 192_000);
+                let mut channels = wf.nChannels.clamp(1, 8);
+                let float_mix = wf.wBitsPerSample == 32
+                    && (wf.wFormatTag == WAVE_FORMAT_IEEE_FLOAT
+                        || (wf.wFormatTag == 0xFFFE && (*(mix as *const WAVEFORMATEXTENSIBLE)).SubFormat.data1 == 3));
+                let plain = |ch: u16| WAVEFORMATEX {
+                    wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
+                    nChannels: ch,
+                    nSamplesPerSec: rate,
+                    nAvgBytesPerSec: rate * u32::from(ch) * 4,
+                    nBlockAlign: ch * 4,
+                    wBitsPerSample: 32,
+                    cbSize: 0,
+                };
+                let ev_flag = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+                let conv = ev_flag | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                let mut init = if float_mix {
+                    client.Initialize(AUDCLNT_SHAREMODE_SHARED, ev_flag, MIRROR_BUFFER_HNS, 0, mix, Some(guid))
+                } else {
+                    client.Initialize(AUDCLNT_SHAREMODE_SHARED, conv, MIRROR_BUFFER_HNS, 0, &plain(channels), Some(guid))
+                };
+                if init.is_err() {
+                    if let Ok(c2) = dev.Activate(CLSCTX_ALL, None) {
+                        client = c2;
+                        channels = 2;
+                        init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, conv, MIRROR_BUFFER_HNS, 0, &plain(2), Some(guid));
+                    }
+                }
+                CoTaskMemFree(Some(mix as *const _));
+                if init.is_err() || client.SetEventHandle(event).is_err() {
+                    let _ = CloseHandle(event);
+                    return None;
+                }
+                let Ok(buffer_frames) = client.GetBufferSize() else {
+                    let _ = CloseHandle(event);
+                    return None;
+                };
+                let Ok(render) = client.GetService::<IAudioRenderClient>() else {
+                    let _ = CloseHandle(event);
+                    return None;
+                };
+                let session_vol = client.GetService::<ISimpleAudioVolume>().ok();
+                if buffer_frames > 0
+                    && let Ok(_ptr) = render.GetBuffer(buffer_frames)
+                {
+                    let _ = render.ReleaseBuffer(buffer_frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+                }
+                if client.Start().is_err() {
+                    let _ = CloseHandle(event);
+                    return None;
+                }
+                Some(Self { client, render, session_vol, event, buffer_frames, rate, channels })
+            }
+        }
+    }
+
+    impl Drop for MirrorRenderStream {
         fn drop(&mut self) {
-            // SAFETY: Stops owned mirror client cleanly on drop.
+            // SAFETY: Stops owned `IAudioClient` and closes owned event handle.
             unsafe {
                 let _ = self.client.Stop();
+                let _ = CloseHandle(self.event);
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn resample_mirror(
-        src: &[f32],
-        src_frames: usize,
-        src_rate: u32,
-        src_ch: usize,
-        dst_rate: u32,
-        dst_ch: usize,
-        volume: f32,
-        phase: &mut f64,
-        prev: &mut [f32; 2],
-        out: &mut Vec<f32>,
-    ) -> usize {
-        out.clear();
-        let read_lr = |idx: isize| -> [f32; 2] {
-            if idx < 0 {
-                return *prev;
-            }
-            let f = (idx as usize).min(src_frames - 1) * src_ch;
-            let l = src[f] * volume;
-            let r = if src_ch >= 2 { src[f + 1] * volume } else { l };
-            [l, r]
-        };
-        let push = |out: &mut Vec<f32>, l: f32, r: f32| match dst_ch {
-            1 => out.push((l + r) * 0.5),
-            2 => {
-                out.push(l);
-                out.push(r);
-            }
-            n => {
-                out.push(l);
-                out.push(r);
-                for _ in 2..n {
-                    out.push(0.0);
+    struct ActiveMirror {
+        stream: MirrorRenderStream,
+        consumer: SpscConsumer,
+        asrc: AsrcResampler,
+        stereo_buf: Vec<f32>,
+    }
+
+    fn apply_mirror_levels(outs: &[ActiveMirror], vol: f32, muted: bool) {
+        for o in outs {
+            if let Some(ref sv) = o.stream.session_vol {
+                // SAFETY: `sv` is owned on this COM MTA thread.
+                unsafe {
+                    let _ = sv.SetMasterVolume(vol, std::ptr::null());
+                    let _ = sv.SetMute(muted, std::ptr::null());
                 }
             }
-        };
-        if src_rate == dst_rate {
-            out.reserve(src_frames * dst_ch);
-            for i in 0..src_frames {
-                let lr = read_lr(i as isize);
-                push(out, lr[0], lr[1]);
+        }
+    }
+
+    fn pump_mirror_output(o: &mut ActiveMirror, paused: bool) {
+        // SAFETY: Owned WASAPI interfaces accessed strictly on this COM MTA thread.
+        unsafe {
+            let Ok(padding) = o.stream.client.GetCurrentPadding() else {
+                return;
+            };
+            let room = o.stream.buffer_frames.saturating_sub(padding) as usize;
+            if room == 0 {
+                return;
             }
-            *prev = read_lr((src_frames - 1) as isize);
-            return src_frames;
+            if paused {
+                if let Ok(_ptr) = o.stream.render.GetBuffer(room as u32) {
+                    let _ = o.stream.render.ReleaseBuffer(room as u32, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+                }
+                return;
+            }
+            let ch = o.stream.channels as usize;
+            let Some(total_samples) = room.checked_mul(ch).filter(|&s| s <= isize::MAX as usize / std::mem::size_of::<f32>()) else {
+                return;
+            };
+            let need_stereo = room * 2;
+            if o.stereo_buf.len() < need_stereo {
+                o.stereo_buf.resize(need_stereo, 0.0);
+            }
+            o.asrc.pull_stereo(&mut o.consumer, &mut o.stereo_buf[..need_stereo], room);
+            if let Ok(ptr) = o.stream.render.GetBuffer(room as u32) {
+                let dst = std::slice::from_raw_parts_mut(ptr as *mut f32, total_samples);
+                expand_stereo_to_channels(&o.stereo_buf[..need_stereo], dst, ch);
+                let _ = o.stream.render.ReleaseBuffer(room as u32, 0);
+            }
         }
-        let step = f64::from(src_rate.max(1)) / f64::from(dst_rate.max(1));
-        let limit = src_frames as f64;
-        let mut pos = *phase;
-        let mut written = 0usize;
-        while pos < limit {
-            let idx = pos.floor() as isize;
-            let frac = (pos - idx as f64) as f32;
-            let a = read_lr(idx);
-            let b = read_lr(idx + 1);
-            push(out, a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac);
-            written += 1;
-            pos += step;
+    }
+
+    fn run_player_mirror_hub(
+        targets: Vec<(String, GUID, SpscConsumer)>,
+        src_rate: u32,
+        ctrl: Arc<MirrorControl>,
+        stop_event: PlayerEventHandle,
+    ) {
+        let _com = PlayerComMta::enter();
+        // SAFETY: Raises mirror render hub thread priority to `TIME_CRITICAL` for click-free sync.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         }
-        *phase = pos - limit;
-        *prev = read_lr((src_frames - 1) as isize);
-        written
+        let _mmcss = PlayerMmcssGuard::enter_pro_audio();
+
+        let mut outs: Vec<ActiveMirror> = Vec::with_capacity(targets.len());
+        for (dev_id, guid, consumer) in targets {
+            if let Some(stream) = MirrorRenderStream::connect(&dev_id, &guid) {
+                let asrc = AsrcResampler::new(src_rate, stream.rate, MIRROR_ASRC_TARGET_MS);
+                let stereo_buf = Vec::with_capacity((stream.buffer_frames as usize).max(512) * 2);
+                outs.push(ActiveMirror { stream, consumer, asrc, stereo_buf });
+            }
+        }
+        if outs.is_empty() {
+            return;
+        }
+
+        let mut handles: Vec<HANDLE> = Vec::with_capacity(outs.len() + 1);
+        handles.push(stop_event.0);
+        for o in &outs {
+            handles.push(o.stream.event);
+        }
+
+        let mut last_vol_bits = u32::MAX;
+        let mut last_muted = !ctrl.session_muted.load(Ordering::Acquire);
+        let mut was_paused = false;
+
+        while !ctrl.stop.load(Ordering::Acquire) {
+            // SAFETY: All handles remain valid for the entire loop lifetime.
+            let waited = unsafe { WaitForMultipleObjects(&handles, false, 30) };
+            if ctrl.stop.load(Ordering::Acquire) || waited.0 == WAIT_OBJECT_0.0 {
+                break;
+            }
+
+            let vol_bits = ctrl.session_vol_bits.load(Ordering::Acquire);
+            let muted = ctrl.session_muted.load(Ordering::Acquire);
+            if vol_bits != last_vol_bits || muted != last_muted {
+                apply_mirror_levels(&outs, f32::from_bits(vol_bits), muted);
+                last_vol_bits = vol_bits;
+                last_muted = muted;
+            }
+
+            if ctrl.clear_req.swap(false, Ordering::AcqRel) {
+                for o in &mut outs {
+                    o.consumer.clear();
+                    o.asrc.reset();
+                }
+            }
+
+            let paused = ctrl.paused.load(Ordering::Acquire);
+            if !paused && was_paused {
+                for o in &mut outs {
+                    o.asrc.reset();
+                }
+            }
+            was_paused = paused;
+
+            for o in &mut outs {
+                pump_mirror_output(o, paused);
+            }
+        }
     }
 
     struct Wasapi {
@@ -341,48 +615,29 @@ mod wasapi {
         volume: f32,
         started: bool,
         paused: bool,
+        /// Remaining anti-click fade-in frames after start, resume, seek, or device switch.
+        fade_in_rem: usize,
+        fade_in_total: usize,
         /// Atlamada temizlenen kuyruk saat konumunu geri götürmesin diye eklenen düzeltme.
         played_offset: u64,
         session_guid: Option<GUID>,
         display_name: Option<String>,
         primary_device_id: Option<String>,
-        mirrors: Vec<MirrorOut>,
+        mirror_hub: Option<MirrorHub>,
         last_route_check: Instant,
     }
 
     // WASAPI nesneleri serbest iş parçacıklıdır (MTA); çıkış tek bir iş parçacığından sürülür.
     unsafe impl Send for Wasapi {}
 
-    struct ComMta(bool);
-    impl ComMta {
-        fn enter() -> Self {
-            // SAFETY: Initializes COM MTA once per thread, balanced by `CoUninitialize` on drop iff `is_ok()`.
-            Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() })
-        }
-    }
-    impl Drop for ComMta {
-        fn drop(&mut self) {
-            if self.0 {
-                // SAFETY: Matches successful `CoInitializeEx` on this thread.
-                unsafe { windows::Win32::System::Com::CoUninitialize() };
-            }
-        }
-    }
-
-    fn ensure_com() {
-        thread_local! {
-            static COM_MTA: ComMta = ComMta::enter();
-        }
-        COM_MTA.with(|_| {});
-    }
-
     fn open_client(device_id: Option<&str>, session_guid: Option<&GUID>, display_name: Option<&str>) -> anyhow::Result<OpenClient> {
         ensure_com();
+        // SAFETY: COM MTA is active via `ensure_com`; `mix` is freed with `CoTaskMemFree`.
         unsafe {
             let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).context("MMDeviceEnumerator")?;
             let dev = match device_id.filter(|id| !id.trim().is_empty()) {
                 Some(id) => {
-                    let w = wide(id);
+                    let w = player_wide(id);
                     en.GetDevice(PCWSTR(w.as_ptr())).or_else(|_| en.GetDefaultAudioEndpoint(eRender, eConsole)).context("audio endpoint")?
                 }
                 None => en.GetDefaultAudioEndpoint(eRender, eConsole).context("default audio endpoint")?,
@@ -424,7 +679,7 @@ mod wasapi {
             if let Some(name) = display_name.filter(|s| !s.trim().is_empty())
                 && let Ok(ctrl) = client.GetService::<IAudioSessionControl>()
             {
-                let w = wide(name);
+                let w = player_wide(name);
                 let _ = ctrl.SetDisplayName(PCWSTR(w.as_ptr()), std::ptr::null());
             }
             let buffer_frames = client.GetBufferSize()?;
@@ -446,6 +701,7 @@ mod wasapi {
     pub fn wasapi_sink_named(display_name: Option<&str>, device_id: Option<&str>) -> anyhow::Result<Box<dyn AudioSink>> {
         let session_guid = display_name.filter(|s| !s.trim().is_empty()).map(|_| next_session_guid());
         let open = open_client(device_id, session_guid.as_ref(), display_name)?;
+        let fade = fade_frames_for(open.rate);
         Ok(Box::new(Wasapi {
             client: open.client,
             render: open.render,
@@ -457,11 +713,13 @@ mod wasapi {
             volume: 1.0,
             started: false,
             paused: true,
+            fade_in_rem: fade,
+            fade_in_total: fade,
             played_offset: 0,
             session_guid,
             display_name: display_name.map(str::to_owned),
             primary_device_id: device_id.map(str::to_owned),
-            mirrors: Vec::new(),
+            mirror_hub: None,
             last_route_check: Instant::now(),
         }))
     }
@@ -469,10 +727,16 @@ mod wasapi {
     impl Wasapi {
         fn device_played(&self) -> u64 {
             let mut pos = 0u64;
+            // SAFETY: Owned `IAudioClock` queried on audio thread.
             if unsafe { self.clock.GetPosition(&mut pos, None) }.is_err() || self.clock_freq == 0 {
                 return 0;
             }
             (pos as u128 * self.rate as u128 / self.clock_freq as u128) as u64
+        }
+
+        fn arm_fade_in(&mut self) {
+            self.fade_in_total = fade_frames_for(self.rate);
+            self.fade_in_rem = self.fade_in_total;
         }
     }
 
@@ -485,18 +749,27 @@ mod wasapi {
         }
         fn write(&mut self, interleaved: &[f32]) -> usize {
             let ch = self.channels as usize;
+            // SAFETY: Owned `IAudioClient` queried on audio thread.
             let padding = unsafe { self.client.GetCurrentPadding() }.unwrap_or(self.buffer_frames);
             let room = self.buffer_frames.saturating_sub(padding) as usize;
             let n = (interleaved.len() / ch).min(room);
             if n == 0 {
                 return 0;
             }
+            let Some(samples) = n.checked_mul(ch).filter(|&s| s <= isize::MAX as usize / std::mem::size_of::<f32>()) else {
+                return 0;
+            };
+            // SAFETY: `GetBuffer`/`ReleaseBuffer` paired on owned `IAudioRenderClient`.
             unsafe {
-                let Some(samples) = n.checked_mul(ch).filter(|&s| s <= isize::MAX as usize / std::mem::size_of::<f32>()) else { return 0 };
                 let Ok(ptr) = self.render.GetBuffer(n as u32) else { return 0 };
                 let out = std::slice::from_raw_parts_mut(ptr as *mut f32, samples);
-                for (o, i) in out.iter_mut().zip(interleaved) {
-                    *o = i * self.volume;
+                scale_f32_into(&interleaved[..samples], out, self.volume);
+                if self.fade_in_rem > 0 {
+                    let apply = self.fade_in_rem.min(n);
+                    let start_g = 1.0 - (self.fade_in_rem as f32 / self.fade_in_total.max(1) as f32);
+                    let end_g = 1.0 - ((self.fade_in_rem - apply) as f32 / self.fade_in_total.max(1) as f32);
+                    apply_ramp_interleaved(&mut out[..apply * ch], ch, start_g, end_g);
+                    self.fade_in_rem -= apply;
                 }
                 let _ = self.render.ReleaseBuffer(n as u32, 0);
                 if !self.started && !self.paused {
@@ -504,11 +777,8 @@ mod wasapi {
                     self.started = true;
                 }
             }
-            if !self.mirrors.is_empty() {
-                let slice = &interleaved[..n * ch];
-                for m in &mut self.mirrors {
-                    m.write_from(slice, self.rate, ch, self.volume, self.paused);
-                }
+            if let Some(hub) = self.mirror_hub.as_mut() {
+                hub.push_frames(&interleaved[..samples], ch, self.volume);
             }
             n
         }
@@ -517,24 +787,19 @@ mod wasapi {
         }
         fn pause(&mut self, on: bool) {
             self.paused = on;
+            if let Some(hub) = self.mirror_hub.as_ref() {
+                hub.set_paused(on);
+            }
+            // SAFETY: Owned `IAudioClient` started/stopped cleanly on audio thread.
             unsafe {
                 if on {
                     let _ = self.client.Stop();
                     self.started = false;
-                    for m in &mut self.mirrors {
-                        let _ = m.client.Stop();
-                        m.started = false;
-                    }
                 } else {
+                    self.arm_fade_in();
                     if !self.started {
                         let _ = self.client.Start();
                         self.started = true;
-                    }
-                    for m in &mut self.mirrors {
-                        if !m.started {
-                            let _ = m.client.Start();
-                            m.started = true;
-                        }
                     }
                 }
             }
@@ -544,25 +809,22 @@ mod wasapi {
         }
         fn flush(&mut self) {
             let before = self.played_frames();
+            if let Some(hub) = self.mirror_hub.as_ref() {
+                hub.request_flush();
+            }
+            // SAFETY: Stops and resets owned `IAudioClient` on seek.
             unsafe {
                 let _ = self.client.Stop();
                 let _ = self.client.Reset();
-                for m in &mut self.mirrors {
-                    let _ = m.client.Stop();
-                    let _ = m.client.Reset();
-                    m.started = false;
-                }
             }
             // Reset aygıt saatini sıfırlar: sayaç geri gitmesin.
             self.played_offset = before.saturating_sub(self.device_played());
             self.started = false;
+            self.arm_fade_in();
             if !self.paused {
+                // SAFETY: Starts owned `IAudioClient` cleanly after reset.
                 unsafe {
                     let _ = self.client.Start();
-                    for m in &mut self.mirrors {
-                        let _ = m.client.Start();
-                        m.started = true;
-                    }
                 }
                 self.started = true;
             }
@@ -573,8 +835,9 @@ mod wasapi {
                 return false;
             }
             self.last_route_check = Instant::now();
-            // Read current primary session volume/mute so mirrors stay in lockstep with mixer slider/mute.
-            let saved_session_vol = {
+
+            // Sync mixer session volume/mute to mirror hub thread lock-free (only when needed).
+            let saved_session_vol = if self.mirror_hub.is_some() || route_file(&guid).exists() {
                 // SAFETY: COM MTA is active; `GetService` on owned `IAudioClient` reads session level safely.
                 unsafe {
                     self.client.GetService::<ISimpleAudioVolume>().ok().and_then(|v| {
@@ -583,11 +846,11 @@ mod wasapi {
                         Some((vol, muted))
                     })
                 }
+            } else {
+                None
             };
-            if let Some((vol, muted)) = saved_session_vol {
-                for m in &self.mirrors {
-                    m.sync_session_level(vol, muted);
-                }
+            if let (Some((vol, muted)), Some(hub)) = (saved_session_vol, self.mirror_hub.as_ref()) {
+                hub.sync_session_level(vol, muted);
             }
             let path = route_file(&guid);
             let Ok(raw) = std::fs::read_to_string(&path) else { return false };
@@ -597,6 +860,7 @@ mod wasapi {
             let extra_targets = &targets[1..];
 
             let mut primary_changed = false;
+            let mut rate_changed = false;
             if self.primary_device_id.as_deref() != Some(primary_target) {
                 let before = self.played_frames();
                 if let Ok(next) = open_client(Some(primary_target), Some(&guid), self.display_name.as_deref()) {
@@ -622,12 +886,14 @@ mod wasapi {
                     self.rate = next.rate;
                     self.channels = next.channels;
                     self.primary_device_id = Some(primary_target.to_owned());
-                    self.played_offset = if prev_rate == self.rate {
+                    rate_changed = prev_rate != self.rate;
+                    self.played_offset = if !rate_changed {
                         before
                     } else {
                         (u128::from(before) * u128::from(self.rate) / u128::from(prev_rate)) as u64
                     };
                     self.started = false;
+                    self.arm_fade_in();
                     if !self.paused {
                         // SAFETY: COM MTA is active; `next.client` is initialized and ready to start.
                         unsafe {
@@ -639,26 +905,30 @@ mod wasapi {
                 }
             }
 
-            // Reconcile simultaneous secondary mirror outputs cleanly.
-            let mut prev_mirrors = std::mem::take(&mut self.mirrors);
-            let mut next_mirrors = Vec::with_capacity(extra_targets.len());
-            for (idx, &dev_id) in extra_targets.iter().enumerate() {
-                if dev_id == primary_target {
-                    continue;
-                }
-                if let Some(pos) = prev_mirrors.iter().position(|m| m.device_id == dev_id) {
-                    next_mirrors.push(prev_mirrors.swap_remove(pos));
-                } else if let Some(m) = MirrorOut::open(dev_id, mirror_guid_for(guid, idx as u16), saved_session_vol) {
-                    next_mirrors.push(m);
+            // Reconcile simultaneous secondary mirror hub cleanly (rebuilding only when targets or rate changed).
+            let desired: Vec<String> = extra_targets
+                .iter()
+                .copied()
+                .filter(|&id| id != primary_target)
+                .map(str::to_owned)
+                .collect();
+            let same_hub = self
+                .mirror_hub
+                .as_ref()
+                .is_some_and(|h| !rate_changed && h.src_rate == self.rate && h.device_ids == desired);
+            if !same_hub {
+                self.mirror_hub = None;
+                if !desired.is_empty() {
+                    self.mirror_hub = MirrorHub::open(desired, guid, self.rate, self.paused, saved_session_vol);
                 }
             }
-            self.mirrors = next_mirrors;
             primary_changed
         }
     }
 
     impl Drop for Wasapi {
         fn drop(&mut self) {
+            self.mirror_hub = None;
             // SAFETY: Owned `IAudioClient` stopped cleanly before drop.
             unsafe {
                 let _ = self.client.Stop();
