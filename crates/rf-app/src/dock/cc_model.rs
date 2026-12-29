@@ -513,13 +513,14 @@ pub fn mixer_column_rows(apps: &[usize], max_rows: usize) -> usize {
 }
 
 /// Height budget (in `DETAIL_ROW_H` units) for the unified multi-output mixer:
-/// compact side-by-side peripheral master strip at the top + all app cards below with per-peripheral toggles.
-pub fn mixer_unified_rows(dev_count: usize, total_apps: usize, max_rows: usize) -> usize {
+/// compact side-by-side peripheral master strip at the top + all app cards below with
+/// independent per-peripheral sliders when an app outputs to 2+ peripherals simultaneously.
+pub fn mixer_unified_rows(dev_count: usize, total_apps: usize, extra_mirror_sliders: usize, max_rows: usize) -> usize {
     if dev_count == 0 {
         return 2;
     }
     let master_band_rows = dev_count.div_ceil(3) * 3;
-    let app_rows = if total_apps == 0 { 2 } else { (total_apps * 9).div_ceil(4) };
+    let app_rows = if total_apps == 0 { 2 } else { (total_apps * 9).div_ceil(4) + extra_mirror_sliders };
     let needed = master_band_rows + app_rows + 2;
     needed.min(max_rows.clamp(DETAIL_USABLE_ROWS, MIXER_MAX_ROWS))
 }

@@ -215,8 +215,12 @@ fn take_pwstr(p: PWSTR) -> String {
     out
 }
 
+fn is_own_media_raw(display_name: &str, grouping: &GUID) -> bool {
+    grouping.data3 == OWN_MEDIA_MARKER && !display_name.is_empty() && !display_name.starts_with('@')
+}
+
 fn is_own_media_session(s: &Session) -> bool {
-    !s.system && s.grouping.data3 == OWN_MEDIA_MARKER && !s.display_name.is_empty() && !s.display_name.starts_with('@')
+    !s.system && is_own_media_raw(&s.display_name, &s.grouping)
 }
 
 /// The output devices that are in use, each with its id (the system's own list: `EnumAudioEndpoints`).
@@ -264,7 +268,13 @@ fn device_sessions(dev: &IMMDevice, system: bool) -> Vec<Session> {
             let Ok(volume) = control.cast::<ISimpleAudioVolume>() else { continue };
             let display_name = control.GetDisplayName().map(take_pwstr).unwrap_or_default();
             let grouping = control.GetGroupingParam().unwrap_or_default();
-            if grouping.data3 == crate::audio_mirror::MIRROR_SESSION_MARKER {
+            // Hide our internal mirror sessions AND any unnamed/stale sessions belonging to
+            // our own `rustyfiles.exe` process so switching peripherals never spawns duplicate
+            // "rustyfiles" rows in the mixer. Named JDK-Files media players keep `OWN_MEDIA_MARKER`.
+            if grouping.data3 == crate::audio_mirror::MIRROR_SESSION_MARKER
+                || display_name == crate::audio_mirror::MIRROR_DISPLAY_TAG
+                || (!is_system && pid == GetCurrentProcessId() && !is_own_media_raw(&display_name, &grouping))
+            {
                 continue;
             }
             out.push(Session { pid, system: is_system, active, volume, display_name, grouping });
@@ -899,11 +909,25 @@ pub fn route_mixer_app(pids: &[u32], exe: Option<&std::path::Path>, route_guid: 
     ok
 }
 
+fn write_media_route_file(hex: &str, primary_device_id: &str, extras: &[(String, f32, bool)]) -> bool {
+    let dir = std::env::temp_dir().join("jdkfiles-audio-routes");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let mut payload = String::from(primary_device_id);
+    for (dev_id, vol, muted) in extras {
+        use std::fmt::Write as _;
+        let m = u8::from(*muted);
+        let _ = write!(&mut payload, "\n{dev_id}|{:.4}|{m}", vol.clamp(0.0, 1.0));
+    }
+    std::fs::write(dir.join(format!("{hex}.route")), payload).is_ok()
+}
+
 /// Applies the complete set of active output peripherals for one mixer app:
 /// - `primary_device_id` receives the app's native audio stream (via `AudioPolicyConfig` for external apps,
 ///   or the primary WASAPI sink for JDK-Files media windows).
 /// - `extra_device_ids` play the exact same app simultaneously in low-latency sync (via native multi-sink
-///   PCM fan-out for JDK-Files media players, or Windows 10/11 Process Loopback + `IAudioClient3` for external apps).
+///   PCM fan-out for JDK-Files media players, or Windows 10/11 Process Loopback + event-driven WASAPI for external apps).
 pub fn set_app_outputs(
     app_key: &str,
     pids: &[u32],
@@ -919,17 +943,9 @@ pub fn set_app_outputs(
         .cloned()
         .collect();
     if let Some(hex) = route_guid.filter(|s| !s.is_empty()) {
-        let dir = std::env::temp_dir().join("jdkfiles-audio-routes");
-        if std::fs::create_dir_all(&dir).is_err() {
-            return false;
-        }
-        let mut payload = String::from(primary_device_id);
-        for extra in &extras {
-            payload.push('\n');
-            payload.push_str(extra);
-        }
         crate::audio_mirror::record_media_mirrors(app_key, &extras);
-        return std::fs::write(dir.join(format!("{hex}.route")), payload).is_ok();
+        let states = crate::audio_mirror::media_mirror_states(app_key);
+        return write_media_route_file(hex, primary_device_id, &states);
     }
     let mut ok = true;
     if change_primary {
@@ -937,6 +953,36 @@ pub fn set_app_outputs(
     }
     let mirror_ok = crate::audio_mirror::set_external_mirrors(app_key, pids, exe, &extras);
     ok && mirror_ok
+}
+
+/// Sets the independent volume (`0.0..=1.0`) for `app_key` on a secondary mirrored peripheral.
+pub fn set_app_mirror_level(
+    app_key: &str,
+    route_guid: Option<&str>,
+    primary_device_id: &str,
+    mirror_device_id: &str,
+    volume: f32,
+) {
+    crate::audio_mirror::set_mirror_level(app_key, mirror_device_id, volume);
+    if let Some(hex) = route_guid.filter(|s| !s.is_empty()) {
+        let states = crate::audio_mirror::media_mirror_states(app_key);
+        let _ = write_media_route_file(hex, primary_device_id, &states);
+    }
+}
+
+/// Sets the independent mute state for `app_key` on a secondary mirrored peripheral.
+pub fn set_app_mirror_muted(
+    app_key: &str,
+    route_guid: Option<&str>,
+    primary_device_id: &str,
+    mirror_device_id: &str,
+    muted: bool,
+) {
+    crate::audio_mirror::set_mirror_muted(app_key, mirror_device_id, muted);
+    if let Some(hex) = route_guid.filter(|s| !s.is_empty()) {
+        let states = crate::audio_mirror::media_mirror_states(app_key);
+        let _ = write_media_route_file(hex, primary_device_id, &states);
+    }
 }
 
 #[cfg(test)]

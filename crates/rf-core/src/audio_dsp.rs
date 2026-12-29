@@ -65,6 +65,48 @@ unsafe fn scale_f32_into_avx2(src: &[f32], dst: &mut [f32], gain: f32) {
     scale_f32_into_scalar(&src[rem..n], &mut dst[rem..n], gain);
 }
 
+/// Multiplies `buf` in-place by `gain` using AVX2 8-wide SIMD on x86_64 CPUs when available.
+pub fn scale_f32_in_place(buf: &mut [f32], gain: f32) {
+    if buf.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check above verified AVX2 support.
+            unsafe {
+                scale_f32_in_place_avx2(buf, gain);
+            }
+            return;
+        }
+    }
+    for s in buf.iter_mut() {
+        *s *= gain;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+// SAFETY: Caller must verify `is_x86_feature_detected!("avx2")`.
+unsafe fn scale_f32_in_place_avx2(buf: &mut [f32], gain: f32) {
+    use std::arch::x86_64::{_mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps};
+    let n = buf.len();
+    let chunks = n / 8;
+    let vgain = _mm256_set1_ps(gain);
+    let ptr = buf.as_mut_ptr();
+    for c in 0..chunks {
+        let off = c * 8;
+        // SAFETY: `off + 8 <= n`, so unaligned 256-bit load/store stays strictly in bounds.
+        unsafe {
+            let p = ptr.add(off);
+            _mm256_storeu_ps(p, _mm256_mul_ps(_mm256_loadu_ps(p), vgain));
+        }
+    }
+    for s in &mut buf[chunks * 8..] {
+        *s *= gain;
+    }
+}
+
 /// Applies a smooth linear gain ramp from `start_gain` to `end_gain` across interleaved `ch`-channel
 /// audio frames in-place. Eliminates audible clicks/pops on start, stop, seek, or device switch.
 pub fn apply_ramp_interleaved(buf: &mut [f32], ch: usize, start_gain: f32, end_gain: f32) {

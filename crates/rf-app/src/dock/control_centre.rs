@@ -104,6 +104,10 @@ const SL_MIC: usize = 2;
 const SL_SCREEN: usize = 50;
 /// The mixer's sliders: this plus the slider's place in the detail (`cc_model::mixer_slot`).
 const SL_APP: usize = 100;
+/// Independent per-peripheral mirror sliders (`SL_MIRROR + index` into `mirror_slider_at`).
+const SL_MIRROR: usize = 10_000;
+/// Width of the per-peripheral label badge beside each independent slider when an app plays on 2+ outputs.
+const MIXER_PERIPH_LABEL_W: f32 = 88.0;
 /// A row of the mixer under a device's name, as in EarTrumpet's flyout: a picture (the program's icon, or the device's speaker),
 /// the slider, the level in per cent. The program's name is the picture's tooltip.
 const MIXER_ICON: f32 = 18.0;
@@ -198,7 +202,7 @@ enum Ev {
     Media(MediaSnapshot),
     Mic(audio::AudioSnapshot),
     /// The output devices and the programs that play on them, with their levels and active simultaneous mirrors.
-    Mixer(Vec<MixerDevice>, HashMap<String, Vec<String>>),
+    Mixer(Vec<MixerDevice>, HashMap<String, Vec<(String, f32, bool)>>),
     /// What was read off the interface's thread: who uses the microphone and the camera, Windows' dark mode, the power mode.
     Seen(InUse, bool, Option<PowerMode>),
     Wifi(WifiSnapshot),
@@ -308,8 +312,8 @@ pub struct CcView {
     /// The mixer: all active output peripherals and the programs / JDK-Files media playbacks on each,
     /// keyed by `(device_id, app_key)` while dragging.
     mixer: Vec<MixerDevice>,
-    /// Secondary output device IDs actively mirrored per `app_key` (simultaneous multi-peripheral audio).
-    mixer_mirrors: HashMap<String, Vec<String>>,
+    /// Secondary output device states `(device_id, volume, muted)` actively mirrored per `app_key`.
+    mixer_mirrors: HashMap<String, Vec<(String, f32, bool)>>,
     mixer_drag: Option<((String, Option<String>), f32)>,
     mixer_route_until: Option<Instant>,
     _mixer_poll: Option<Task<()>>,
@@ -541,7 +545,8 @@ impl CcView {
                 let mixer = if d == Detail::Mixer {
                     let max_rows = self.mixer_max_rows(cx);
                     let total_apps: usize = self.mixer.iter().map(|dev| dev.apps.len()).sum();
-                    cc_model::mixer_unified_rows(self.mixer.len(), total_apps, max_rows)
+                    let extra_sliders = self.mixer_mirror_slider_count();
+                    cc_model::mixer_unified_rows(self.mixer.len(), total_apps, extra_sliders, max_rows)
                 } else {
                     0
                 };
@@ -825,11 +830,8 @@ impl CcView {
         let mut extras: Vec<String> = self
             .mixer_mirrors
             .get(&app_key)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|id| *id != from_primary)
-            .collect();
+            .map(|list| list.iter().map(|(id, _, _)| id.to_owned()).filter(|id| *id != from_primary).collect())
+            .unwrap_or_default();
 
         let (new_primary, change_primary) = if clicked_device == from_primary {
             if extras.is_empty() {
@@ -901,7 +903,17 @@ impl CcView {
         if new_extras.is_empty() {
             self.mixer_mirrors.remove(&app_key);
         } else {
-            self.mixer_mirrors.insert(app_key.clone(), new_extras.clone());
+            let prev = self.mixer_mirrors.get(&app_key);
+            let next_states: Vec<(String, f32, bool)> = new_extras
+                .iter()
+                .map(|dev_id| {
+                    let (v, m) = prev
+                        .and_then(|list| list.iter().find(|(id, _, _)| id == dev_id).map(|&(_, v, m)| (v, m)))
+                        .unwrap_or_else(|| rf_win::audio_mirror::mirror_level(&app_key, dev_id));
+                    (dev_id.to_owned(), v, m)
+                })
+                .collect();
+            self.mixer_mirrors.insert(app_key.clone(), next_states);
         }
         self.mixer_drag = None;
         self.mixer_route_until = Some(Instant::now() + Duration::from_millis(550));
@@ -977,6 +989,102 @@ impl CcView {
         cx.notify();
     }
 
+    /// Toggles mute independently for `app_key` on secondary mirrored peripheral `mirror_device_id`.
+    fn toggle_mirror_mute(
+        &mut self,
+        app_key: String,
+        route_guid: Option<String>,
+        primary_device: String,
+        mirror_device: String,
+        currently_muted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.shown || self.closing {
+            return;
+        }
+        let next_muted = !currently_muted;
+        appvolume::set_app_mirror_muted(&app_key, route_guid.as_deref(), &primary_device, &mirror_device, next_muted);
+        if let Some(list) = self.mixer_mirrors.get_mut(&app_key)
+            && let Some(entry) = list.iter_mut().find(|(id, _, _)| *id == mirror_device)
+        {
+            entry.2 = next_muted;
+        }
+        cx.notify();
+    }
+
+    /// Deterministically enumerates all `(dev_idx, app_idx, app_slot)` rows in unified display order.
+    fn sorted_unified_apps(&self) -> Vec<(usize, usize, usize)> {
+        let mut slot = 0usize;
+        let mut out = Vec::new();
+        for (dev_idx, dev) in self.mixer.iter().enumerate() {
+            for app_idx in 0..dev.apps.len() {
+                out.push((dev_idx, app_idx, slot + 1 + app_idx));
+            }
+            slot += 1 + dev.apps.len();
+        }
+        out.sort_by(|&(d1, a1, _), &(d2, a2, _)| {
+            let x = &self.mixer[d1].apps[a1];
+            let y = &self.mixer[d2].apps[a2];
+            (x.system, x.name.to_lowercase(), &x.key).cmp(&(y.system, y.name.to_lowercase(), &y.key))
+        });
+        out
+    }
+
+    /// Deterministically resolves secondary mirror slider slot `mirror_idx` to
+    /// `(app_key, route_guid, primary_device_id, mirror_device_id, volume, muted)`.
+    fn mirror_slider_at(&self, mirror_idx: usize) -> Option<(String, Option<String>, String, String, f32, bool)> {
+        let mut cursor = 0usize;
+        for (dev_idx, app_idx, _) in self.sorted_unified_apps() {
+            let dev = &self.mixer[dev_idx];
+            let app = &dev.apps[app_idx];
+            if app.system {
+                continue;
+            }
+            let Some(mirrors) = self.mixer_mirrors.get(&app.key) else {
+                continue;
+            };
+            for target_dev in &self.mixer {
+                if target_dev.id == dev.id {
+                    continue;
+                }
+                if let Some(&(_, vol, muted)) = mirrors.iter().find(|(id, _, _)| *id == target_dev.id) {
+                    if cursor == mirror_idx {
+                        return Some((
+                            app.key.to_owned(),
+                            app.route_guid.as_deref().map(str::to_owned),
+                            dev.id.to_owned(),
+                            target_dev.id.to_owned(),
+                            vol,
+                            muted,
+                        ));
+                    }
+                    cursor += 1;
+                }
+            }
+        }
+        None
+    }
+
+    /// Total number of extra per-peripheral mirror sliders currently visible across all apps.
+    fn mixer_mirror_slider_count(&self) -> usize {
+        let mut total = 0usize;
+        for dev in &self.mixer {
+            for app in &dev.apps {
+                if app.system {
+                    continue;
+                }
+                if let Some(mirrors) = self.mixer_mirrors.get(&app.key) {
+                    total += self
+                        .mixer
+                        .iter()
+                        .filter(|t| t.id != dev.id && mirrors.iter().any(|(id, _, _)| *id == t.id))
+                        .count();
+                }
+            }
+        }
+        total
+    }
+
     /// How many programs play on each device of the mixer, in its order.
     fn mixer_apps(&self) -> Vec<usize> {
         self.mixer.iter().map(|d| d.apps.len()).collect()
@@ -999,7 +1107,7 @@ impl CcView {
     fn dragging_speaker(&self, cx: &App) -> bool {
         match self.drag {
             Some(SL_VOLUME) => true,
-            Some(which) if which >= SL_APP => self.mixer_slider(which - SL_APP).is_some_and(|(d, app)| app.is_none() && self.is_speaker(d, cx)),
+            Some(which) if (SL_APP..SL_MIRROR).contains(&which) => self.mixer_slider(which - SL_APP).is_some_and(|(d, app)| app.is_none() && self.is_speaker(d, cx)),
             _ => false,
         }
     }
@@ -1508,6 +1616,22 @@ impl CcView {
                     volume_changed = prev != Some(v) || unmute;
                 }
             }
+            mirror if mirror >= SL_MIRROR => {
+                let Some((app_key, route_guid, primary_dev, mirror_dev, _, _)) = self.mirror_slider_at(mirror - SL_MIRROR) else {
+                    cx.notify();
+                    return false;
+                };
+                let level = fraction.clamp(0.0, 1.0);
+                appvolume::set_app_mirror_level(&app_key, route_guid.as_deref(), &primary_dev, &mirror_dev, level);
+                if let Some(list) = self.mixer_mirrors.get_mut(&app_key)
+                    && let Some(entry) = list.iter_mut().find(|(id, _, _)| *id == mirror_dev)
+                {
+                    entry.1 = level;
+                    if level > 0.0 {
+                        entry.2 = false;
+                    }
+                }
+            }
             app if app >= SL_APP => {
                 let Some((device, key, speaker)) = self.mixer_slider(app - SL_APP).map(|(d, a)| (d.id.clone(), a.map(|a| a.key.clone()), a.is_none() && self.is_speaker(d, cx))) else {
                     cx.notify();
@@ -1578,6 +1702,10 @@ impl CcView {
                 Some((audio::volume_to_slider(self.vol_drag.unwrap_or(a.volume)), cc_model::slider_parts(a.steps)))
             }
             SL_MIC => self.mic.as_ref().map(|a| (audio::volume_to_slider(self.mic_drag.unwrap_or(a.volume)), cc_model::slider_parts(a.steps))),
+            mirror if mirror >= SL_MIRROR => {
+                let (_, _, _, _, vol, _) = self.mirror_slider_at(mirror - SL_MIRROR)?;
+                Some((vol.clamp(0.0, 1.0), 20))
+            }
             app if app >= SL_APP => {
                 let (d, a) = self.mixer_slider(app - SL_APP)?;
                 if a.is_none() && self.is_speaker(d, cx) {
@@ -2181,20 +2309,12 @@ impl CcView {
         // top master-peripheral strip + a stable unified app list underneath.
         let mut slot = 0usize;
         let mut master_cards: Vec<AnyElement> = Vec::with_capacity(device_count);
-        let mut unified_apps: Vec<(usize, usize, usize)> = Vec::new();
         for dev_idx in 0..device_count {
             let apps_len = self.mixer[dev_idx].apps.len();
             master_cards.push(self.render_mixer_master_card(dev_idx, slot, col_w, look, cx));
-            for app_idx in 0..apps_len {
-                unified_apps.push((dev_idx, app_idx, slot + 1 + app_idx));
-            }
             slot += 1 + apps_len;
         }
-        unified_apps.sort_by(|&(d1, a1, _), &(d2, a2, _)| {
-            let x = &self.mixer[d1].apps[a1];
-            let y = &self.mixer[d2].apps[a2];
-            (x.system, x.name.to_lowercase(), &x.key).cmp(&(y.system, y.name.to_lowercase(), &y.key))
-        });
+        let unified_apps = self.sorted_unified_apps();
 
         let mut master_grid = v_flex().w_full().gap(px(cc_model::MIXER_COL_GAP));
         let mut it = master_cards.into_iter();
@@ -2241,10 +2361,20 @@ impl CcView {
             );
         } else {
             let mut app_list = v_flex().w_full().gap(px(6.));
+            let mut mirror_cursor = 0usize;
             for (dev_idx, app_idx, app_slot) in unified_apps {
                 let dev = &self.mixer[dev_idx];
                 let app = &dev.apps[app_idx];
-                app_list = app_list.child(self.render_mixer_unified_app_row(dev, app, app_slot, app_slider_w, &all_targets, look, cx));
+                app_list = app_list.child(self.render_mixer_unified_app_row(
+                    dev,
+                    app,
+                    app_slot,
+                    &mut mirror_cursor,
+                    app_slider_w,
+                    &all_targets,
+                    look,
+                    cx,
+                ));
             }
             rows.push(app_list.into_any_element());
         }
@@ -2471,6 +2601,7 @@ impl CcView {
         dev: &MixerDevice,
         app: &MixerApp,
         slot: usize,
+        mirror_cursor: &mut usize,
         slider_w: f32,
         all_targets: &[(String, String, L)],
         look: &Look,
@@ -2485,7 +2616,7 @@ impl CcView {
 
         let mute_dev = dev.id.clone();
         let mute_key = app.key.clone();
-        let mute_btn = div()
+        let primary_mute_btn = div()
             .id(("cc-mixer-mute", slot))
             .size(px(22.))
             .flex_shrink_0()
@@ -2506,17 +2637,24 @@ impl CcView {
 
         let mirrors = self.mixer_mirrors.get(&app.key);
         let routable = !app.system && (!app.pids.is_empty() || app.route_guid.is_some()) && all_targets.len() > 1;
-        let mut active_count = 1usize;
+        let mut active_mirrors: Vec<(usize, &str, &str, L, f32, bool)> = Vec::new();
         let mut chips: Vec<AnyElement> = Vec::new();
         if routable {
             for (t_idx, (tid, tlabel, ticon)) in all_targets.iter().enumerate() {
-                let is_on = *tid == dev.id || mirrors.is_some_and(|m| m.iter().any(|x| x == tid));
-                if is_on && *tid != dev.id {
-                    active_count += 1;
+                let mirror_state = if *tid != dev.id {
+                    mirrors.and_then(|m| m.iter().find(|(id, _, _)| id == tid).map(|&(_, v, mu)| (v, mu)))
+                } else {
+                    None
+                };
+                let is_on = *tid == dev.id || mirror_state.is_some();
+                if let Some((mvol, mmuted)) = mirror_state {
+                    active_mirrors.push((*mirror_cursor, tid.as_str(), tlabel.as_str(), *ticon, mvol, mmuted));
+                    *mirror_cursor += 1;
                 }
                 chips.push(self.render_output_chip(slot * 16 + t_idx, &dev.id, app, tid, tlabel, *ticon, is_on, look, cx));
             }
         }
+        let active_count = 1 + active_mirrors.len();
 
         let sync_badge = (active_count >= 2).then(|| {
             div()
@@ -2531,7 +2669,7 @@ impl CcView {
                 .child(format!("×{active_count} Sync"))
         });
 
-        let top_line = h_flex()
+        let mut top_line = h_flex()
             .min_h(px(24.))
             .w_full()
             .gap(px(6.))
@@ -2549,32 +2687,151 @@ impl CcView {
             )
             .child(div().flex_1().min_w_0().truncate().text_xs().font_weight(FontWeight::SEMIBOLD).child(label))
             .children(sync_badge)
-            .children(chips)
-            .child(mute_btn);
+            .children(chips);
 
-        let value = if muted {
-            Icon::new(L::VolumeX).size(px(12.)).text_color(secondary).into_any_element()
-        } else {
-            div().text_xs().text_color(secondary).child(((frac * 100.0).round() as i32).to_string()).into_any_element()
-        };
-        let slider_line = h_flex()
-            .h(px(24.))
-            .w_full()
-            .gap(px(MIXER_ROW_GAP))
-            .items_center()
-            .child(self.slider_of(SL_APP + slot, frac, slider_w, look, cx))
-            .child(h_flex().w(px(MIXER_VALUE_W)).flex_shrink_0().justify_end().child(value));
-
-        v_flex()
+        let mut card = v_flex()
             .w_full()
             .p(px(MIXER_COL_PAD))
             .gap(px(3.))
             .rounded(px(10.))
             .bg(look.pal.field_fill().hsla())
             .border_1()
-            .border_color(if active_count >= 2 { look.accent.opacity(0.38) } else { look.pal.separator().hsla() })
-            .child(top_line)
-            .child(slider_line)
+            .border_color(if active_count >= 2 { look.accent.opacity(0.38) } else { look.pal.separator().hsla() });
+
+        if active_count == 1 {
+            top_line = top_line.child(primary_mute_btn);
+            let value = if muted {
+                Icon::new(L::VolumeX).size(px(12.)).text_color(secondary).into_any_element()
+            } else {
+                div().text_xs().text_color(secondary).child(((frac * 100.0).round() as i32).to_string()).into_any_element()
+            };
+            card = card.child(top_line).child(
+                h_flex()
+                    .h(px(24.))
+                    .w_full()
+                    .gap(px(MIXER_ROW_GAP))
+                    .items_center()
+                    .child(self.slider_of(SL_APP + slot, frac, slider_w, look, cx))
+                    .child(h_flex().w(px(MIXER_VALUE_W)).flex_shrink_0().justify_end().child(value)),
+            );
+        } else {
+            // Multi-peripheral mode: one independent volume + mute row per active peripheral.
+            let periph_slider_w = (slider_w - MIXER_PERIPH_LABEL_W - 22.0 - 2.0 * MIXER_ROW_GAP).max(MIXER_MIN_SLIDER_W);
+            let primary_label = short_device_label(&dev.name);
+            let primary_icon = endpoint_glyph(&dev.name);
+            let primary_val = if muted {
+                Icon::new(L::VolumeX).size(px(12.)).text_color(secondary).into_any_element()
+            } else {
+                div().text_xs().text_color(secondary).child(((frac * 100.0).round() as i32).to_string()).into_any_element()
+            };
+            card = card.child(top_line).child(
+                h_flex()
+                    .h(px(24.))
+                    .w_full()
+                    .gap(px(MIXER_ROW_GAP))
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .w(px(MIXER_PERIPH_LABEL_W))
+                            .flex_shrink_0()
+                            .gap(px(4.))
+                            .items_center()
+                            .child(Icon::new(primary_icon).size(px(12.)).text_color(look.accent))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(secondary).child(primary_label)),
+                    )
+                    .child(primary_mute_btn)
+                    .child(self.slider_of(SL_APP + slot, frac, periph_slider_w, look, cx))
+                    .child(h_flex().w(px(MIXER_VALUE_W)).flex_shrink_0().justify_end().child(primary_val)),
+            );
+            for (m_idx, m_dev_id, m_label, m_icon, m_vol, m_muted) in active_mirrors {
+                card = card.child(self.render_mirror_slider_row(
+                    m_idx,
+                    &app.key,
+                    app.route_guid.as_deref(),
+                    &dev.id,
+                    m_dev_id,
+                    m_label,
+                    m_icon,
+                    m_vol,
+                    m_muted,
+                    periph_slider_w,
+                    look,
+                    cx,
+                ));
+            }
+        }
+        card.into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_mirror_slider_row(
+        &self,
+        m_idx: usize,
+        app_key: &str,
+        route_guid: Option<&str>,
+        primary_device: &str,
+        mirror_device: &str,
+        m_label: &str,
+        m_icon: L,
+        m_vol: f32,
+        m_muted: bool,
+        slider_w: f32,
+        look: &Look,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let secondary = look.pal.text_secondary().hsla();
+        let hover = look.pal.hover_fill().hsla();
+        let m_app_key = app_key.to_owned();
+        let m_guid = route_guid.map(str::to_owned);
+        let m_primary = primary_device.to_owned();
+        let m_target = mirror_device.to_owned();
+        let m_mute_btn = div()
+            .id(("cc-mixer-mirror-mute", m_idx))
+            .size(px(22.))
+            .flex_shrink_0()
+            .rounded(px(5.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .child(
+                Icon::new(if m_muted { L::VolumeX } else { L::Volume2 })
+                    .size(px(13.))
+                    .text_color(if m_muted { look.accent } else { secondary }),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_mirror_mute(
+                    m_app_key.to_owned(),
+                    m_guid.as_deref().map(str::to_owned),
+                    m_primary.to_owned(),
+                    m_target.to_owned(),
+                    m_muted,
+                    cx,
+                );
+            }));
+        let m_val = if m_muted {
+            Icon::new(L::VolumeX).size(px(12.)).text_color(secondary).into_any_element()
+        } else {
+            div().text_xs().text_color(secondary).child(format!("{}", (m_vol * 100.0).round() as i32)).into_any_element()
+        };
+        h_flex()
+            .h(px(24.))
+            .w_full()
+            .gap(px(MIXER_ROW_GAP))
+            .items_center()
+            .child(
+                h_flex()
+                    .w(px(MIXER_PERIPH_LABEL_W))
+                    .flex_shrink_0()
+                    .gap(px(4.))
+                    .items_center()
+                    .child(Icon::new(m_icon).size(px(12.)).text_color(look.accent))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(secondary).child(m_label.to_owned())),
+            )
+            .child(m_mute_btn)
+            .child(self.slider_of(SL_MIRROR + m_idx, m_vol.clamp(0.0, 1.0), slider_w, look, cx))
+            .child(h_flex().w(px(MIXER_VALUE_W)).flex_shrink_0().justify_end().child(m_val))
             .into_any_element()
     }
 

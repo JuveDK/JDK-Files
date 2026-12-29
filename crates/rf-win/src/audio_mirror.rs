@@ -15,11 +15,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 
-use rf_core::audio_dsp::{AsrcResampler, SpscConsumer, SpscProducer, expand_stereo_to_channels, stereo_ring};
+use rf_core::audio_dsp::{
+    AsrcResampler, SpscConsumer, SpscProducer, apply_ramp_interleaved, expand_stereo_to_channels, scale_f32_in_place,
+    stereo_ring,
+};
 use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, S_OK, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
@@ -27,7 +30,7 @@ use windows::Win32::Media::Audio::{
     AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
     AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient,
-    IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+    IAudioClient, IAudioRenderClient, IAudioSessionControl, IMMDeviceEnumerator, MMDeviceEnumerator,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
     WAVEFORMATEXTENSIBLE,
 };
@@ -44,6 +47,9 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface, PCSTR, PCWSTR, implement
 /// Marker written into `GUID::data3` of every mirror render session so `appvolume.rs` hides
 /// our internal mirror outputs from the mixer's app list.
 pub const MIRROR_SESSION_MARKER: u16 = 0x4A4D;
+/// Redundant display-name sentinel stamped on every internal mirror session so `appvolume.rs`
+/// always recognizes and filters out mirror sessions even across Windows session-grouping quirks.
+pub const MIRROR_DISPLAY_TAG: &str = "__jdk_mirror__";
 
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const STILL_ACTIVE_CODE: u32 = 259;
@@ -327,6 +333,13 @@ impl EventRenderStream {
                 let _ = CloseHandle(event);
                 return Err(format!("Initialize event render: {e}"));
             }
+            // Stamp BOTH GroupingParam AND DisplayName so Windows' audio session enumerator
+            // identifies this as an internal mirror and never duplicates `rustyfiles` in the mixer.
+            if let Ok(ctrl) = client.GetService::<IAudioSessionControl>() {
+                let tag = mirror_wide(MIRROR_DISPLAY_TAG);
+                let _ = ctrl.SetDisplayName(PCWSTR(tag.as_ptr()), std::ptr::null());
+                let _ = ctrl.SetGroupingParam(&guid, std::ptr::null());
+            }
             if let Err(e) = client.SetEventHandle(event) {
                 let _ = CloseHandle(event);
                 return Err(format!("SetEventHandle: {e}"));
@@ -366,11 +379,47 @@ impl Drop for EventRenderStream {
     }
 }
 
+struct MirrorGain {
+    vol_bits: AtomicU32,
+    muted: AtomicBool,
+}
+
+impl MirrorGain {
+    fn new(volume: f32, muted: bool) -> Self {
+        Self {
+            vol_bits: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
+            muted: AtomicBool::new(muted),
+        }
+    }
+
+    fn set_volume(&self, volume: f32) {
+        let v = volume.clamp(0.0, 1.0);
+        self.vol_bits.store(v.to_bits(), Ordering::Release);
+        if v > 0.0 {
+            self.muted.store(false, Ordering::Release);
+        }
+    }
+
+    fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Release);
+    }
+
+    fn snapshot(&self) -> (f32, bool) {
+        (f32::from_bits(self.vol_bits.load(Ordering::Acquire)), self.muted.load(Ordering::Acquire))
+    }
+
+    fn effective_gain(&self) -> f32 {
+        let (v, m) = self.snapshot();
+        if m { 0.0 } else { v }
+    }
+}
+
 /// Single event-driven render hub thread servicing all secondary peripherals via
 /// `WaitForMultipleObjects` on each device's independent `AUDCLNT_STREAMFLAGS_EVENTCALLBACK`
-/// handle, each with its own lock-free `SpscConsumer` and AVX2/FMA 4-point Hermite `AsrcResampler`.
+/// handle, each with its own lock-free `SpscConsumer`, independent `MirrorGain`, and
+/// AVX2/FMA 4-point Hermite `AsrcResampler`.
 fn run_render_hub(
-    targets: Vec<(String, u32, SpscConsumer)>,
+    targets: Vec<(String, u32, SpscConsumer, Arc<MirrorGain>)>,
     capture_rate: u32,
     stop: Arc<AtomicBool>,
     stop_event: MirrorEventHandle,
@@ -387,15 +436,18 @@ fn run_render_hub(
         consumer: SpscConsumer,
         asrc: AsrcResampler,
         stereo_buf: Vec<f32>,
+        gain: Arc<MirrorGain>,
+        last_gain: f32,
     }
 
     let mut outs: Vec<ActiveOut> = Vec::with_capacity(targets.len());
-    for (dev_id, seed, consumer) in targets {
+    for (dev_id, seed, consumer, gain) in targets {
         match EventRenderStream::open(&dev_id, seed) {
             Ok(stream) => {
                 let asrc = AsrcResampler::new(capture_rate, stream.rate, ASRC_TARGET_MS);
                 let stereo_buf = Vec::with_capacity((stream.buffer_frames as usize).max(512) * 2);
-                outs.push(ActiveOut { stream, consumer, asrc, stereo_buf });
+                let last_gain = gain.effective_gain();
+                outs.push(ActiveOut { stream, consumer, asrc, stereo_buf, gain, last_gain });
             }
             Err(e) => log::warn!("audio_mirror: render open failed on {dev_id}: {e}"),
         }
@@ -436,6 +488,20 @@ fn run_render_hub(
                     continue;
                 };
                 o.asrc.pull_stereo(&mut o.consumer, &mut o.stereo_buf[..need_stereo], room);
+                let target_gain = o.gain.effective_gain();
+                if target_gain <= 1e-6 && o.last_gain <= 1e-6 {
+                    if let Ok(_ptr) = o.stream.render.GetBuffer(room as u32) {
+                        let _ = o.stream.render.ReleaseBuffer(room as u32, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+                    }
+                    o.last_gain = 0.0;
+                    continue;
+                }
+                if (target_gain - o.last_gain).abs() > 1e-4 {
+                    apply_ramp_interleaved(&mut o.stereo_buf[..need_stereo], 2, o.last_gain, target_gain);
+                } else if (target_gain - 1.0).abs() > 1e-4 {
+                    scale_f32_in_place(&mut o.stereo_buf[..need_stereo], target_gain);
+                }
+                o.last_gain = target_gain;
                 if let Ok(ptr) = o.stream.render.GetBuffer(room as u32) {
                     let dst = std::slice::from_raw_parts_mut(ptr as *mut f32, total_samples);
                     expand_stereo_to_channels(&o.stereo_buf[..need_stereo], dst, ch);
@@ -646,17 +712,26 @@ struct MirrorManager {
     external: HashMap<String, AppMirrorEntry>,
     /// Tracks multi-output extra targets for internal JDK-Files media players (`route_guid`).
     media_extras: HashMap<String, Vec<String>>,
+    /// Independent per-`(app_key, device_id)` volume & mute state shared atomically with active render hubs.
+    levels: HashMap<(String, String), Arc<MirrorGain>>,
+}
+
+impl MirrorManager {
+    fn gain_for(&mut self, app_key: &str, device_id: &str) -> Arc<MirrorGain> {
+        let key = (app_key.to_owned(), device_id.to_owned());
+        Arc::clone(self.levels.entry(key).or_insert_with(|| Arc::new(MirrorGain::new(1.0, false))))
+    }
 }
 
 static MANAGER: LazyLock<Mutex<MirrorManager>> = LazyLock::new(|| Mutex::new(MirrorManager::default()));
 
-fn spawn_worker(root_pid: u32, devices: Vec<String>) -> Option<ActiveWorker> {
+fn spawn_worker(root_pid: u32, devices: Vec<(String, Arc<MirrorGain>)>) -> Option<ActiveWorker> {
     if devices.is_empty() {
         return None;
     }
     let capture_rate = {
         let _com = MirrorComMta::enter();
-        query_device_native_rate(&devices[0])
+        query_device_native_rate(&devices[0].0)
     };
 
     // SAFETY: Creates a manual-reset Win32 event shared across capture + render threads and closed in `ActiveWorker::shutdown`.
@@ -665,13 +740,13 @@ fn spawn_worker(root_pid: u32, devices: Vec<String>) -> Option<ActiveWorker> {
     let stop_handle = MirrorEventHandle(ev);
 
     let mut producers: Vec<SpscProducer> = Vec::with_capacity(devices.len());
-    let mut render_targets: Vec<(String, u32, SpscConsumer)> = Vec::with_capacity(devices.len());
+    let mut render_targets: Vec<(String, u32, SpscConsumer, Arc<MirrorGain>)> = Vec::with_capacity(devices.len());
 
-    for (idx, dev_id) in devices.into_iter().enumerate() {
+    for (idx, (dev_id, gain)) in devices.into_iter().enumerate() {
         let (prod, cons) = stereo_ring(RING_CAPACITY_FRAMES);
         let seed = root_pid.wrapping_add(idx as u32 + 1);
         producers.push(prod);
-        render_targets.push((dev_id, seed, cons));
+        render_targets.push((dev_id, seed, cons, gain));
     }
 
     let stop_r = Arc::clone(&stop);
@@ -737,6 +812,10 @@ pub fn set_external_mirrors(app_key: &str, pids: &[u32], exe: Option<&Path>, ext
         return true;
     }
     let old = mgr.external.remove(app_key);
+    let device_gains: Vec<(String, Arc<MirrorGain>)> = cleaned
+        .iter()
+        .map(|dev_id| (dev_id.clone(), mgr.gain_for(app_key, dev_id)))
+        .collect();
     drop(mgr);
     if let Some(prev) = old {
         prev.shutdown();
@@ -748,7 +827,7 @@ pub fn set_external_mirrors(app_key: &str, pids: &[u32], exe: Option<&Path>, ext
     }
     let workers: Vec<ActiveWorker> = roots
         .into_iter()
-        .filter_map(|root_pid| spawn_worker(root_pid, cleaned.to_vec()))
+        .filter_map(|root_pid| spawn_worker(root_pid, device_gains.clone()))
         .collect();
     if workers.is_empty() {
         return false;
@@ -758,18 +837,63 @@ pub fn set_external_mirrors(app_key: &str, pids: &[u32], exe: Option<&Path>, ext
     true
 }
 
+/// Sets the independent volume (`0.0..=1.0`) for `app_key` on secondary peripheral `device_id`.
+pub fn set_mirror_level(app_key: &str, device_id: &str, volume: f32) {
+    let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    let g = mgr.gain_for(app_key, device_id);
+    g.set_volume(volume);
+}
+
+/// Sets the independent mute state for `app_key` on secondary peripheral `device_id`.
+pub fn set_mirror_muted(app_key: &str, device_id: &str, muted: bool) {
+    let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    let g = mgr.gain_for(app_key, device_id);
+    g.set_muted(muted);
+}
+
+/// Reads the stored independent `(volume, muted)` level for `app_key` on `device_id`.
+pub fn mirror_level(app_key: &str, device_id: &str) -> (f32, bool) {
+    let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    mgr.levels
+        .get(&(app_key.to_owned(), device_id.to_owned()))
+        .map(|g| g.snapshot())
+        .unwrap_or((1.0, false))
+}
+
+/// Returns active media mirror device IDs + their current `(volume, muted)` for `app_key`.
+pub fn media_mirror_states(app_key: &str) -> Vec<(String, f32, bool)> {
+    let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(devs) = mgr.media_extras.get(app_key) else {
+        return Vec::new();
+    };
+    devs.iter()
+        .map(|d| {
+            let (v, m) = mgr
+                .levels
+                .get(&(app_key.to_owned(), d.to_owned()))
+                .map(|g| g.snapshot())
+                .unwrap_or((1.0, false));
+            (d.to_owned(), v, m)
+        })
+        .collect()
+}
+
 /// Records the active secondary output devices for an internal JDK-Files media playback session.
 pub fn record_media_mirrors(app_key: &str, extra_targets: &[String]) {
     let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
     if extra_targets.is_empty() {
         mgr.media_extras.remove(app_key);
     } else {
+        for dev in extra_targets {
+            let _ = mgr.gain_for(app_key, dev);
+        }
         mgr.media_extras.insert(app_key.to_owned(), extra_targets.to_vec());
     }
 }
 
-/// Returns all currently active mirrored secondary device IDs per `app_key`, pruning exited workers.
-pub fn active_mirrors() -> HashMap<String, Vec<String>> {
+/// Returns all currently active mirrored secondary device states `(device_id, volume, muted)`
+/// per `app_key`, pruning exited workers.
+pub fn active_mirrors() -> HashMap<String, Vec<(String, f32, bool)>> {
     let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
     let dead: Vec<String> = mgr
         .external
@@ -782,12 +906,36 @@ pub fn active_mirrors() -> HashMap<String, Vec<String>> {
             to_close.push(entry);
         }
     }
-    let mut out: HashMap<String, Vec<String>> = mgr
-        .external
-        .iter()
-        .map(|(k, v)| (k.to_owned(), v.targets.to_vec()))
-        .collect();
-    out.extend(mgr.media_extras.iter().map(|(k, v)| (k.to_owned(), v.to_vec())));
+    let mut out: HashMap<String, Vec<(String, f32, bool)>> = HashMap::new();
+    for (k, v) in &mgr.external {
+        let list = v
+            .targets
+            .iter()
+            .map(|d| {
+                let (vol, muted) = mgr
+                    .levels
+                    .get(&(k.to_owned(), d.to_owned()))
+                    .map(|g| g.snapshot())
+                    .unwrap_or((1.0, false));
+                (d.to_owned(), vol, muted)
+            })
+            .collect();
+        out.insert(k.to_owned(), list);
+    }
+    for (k, v) in &mgr.media_extras {
+        let list = v
+            .iter()
+            .map(|d| {
+                let (vol, muted) = mgr
+                    .levels
+                    .get(&(k.to_owned(), d.to_owned()))
+                    .map(|g| g.snapshot())
+                    .unwrap_or((1.0, false));
+                (d.to_owned(), vol, muted)
+            })
+            .collect();
+        out.insert(k.to_owned(), list);
+    }
     drop(mgr);
     for entry in to_close {
         entry.shutdown();
