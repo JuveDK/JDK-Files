@@ -150,23 +150,31 @@ pub fn shortcut_entries() -> Vec<(&'static str, &'static str, String)> {
         .collect()
 }
 
+/// Target opened when a row from the tab search palette is chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabEntryTarget {
+    Open(usize),
+    ClosedGroup(u64),
+    ClosedTab { group_id: u64, tab_ix: usize },
+}
+
 pub enum PaletteEvent {
     Dismiss,
     Run(Box<dyn Action>),
     Navigate(PathBuf),
-    /// A tab of the tab search: an open one to switch to, or a closed one to open again (`TabEntry::id`).
-    Tab { closed: bool, id: usize },
+    /// A tab or closed group of the tab search.
+    Tab(TabEntryTarget),
 }
 
-/// One tab the tab search lists.
+/// One tab (or closed tab group) the tab search lists.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TabEntry {
     pub label: String,
     /// The tab's place, written out (its path), matched as well.
     pub detail: String,
     pub closed: bool,
-    /// The open tab's index in the window, or the closed one's in the window's list of closed tabs.
-    pub id: usize,
+    pub is_group: bool,
+    pub target: TabEntryTarget,
 }
 
 impl EventEmitter<PaletteEvent> for CommandPalette {}
@@ -365,7 +373,7 @@ impl CommandPalette {
             Some(Row::Folder(p)) => cx.emit(PaletteEvent::Navigate(p.clone())),
             Some(Row::Tab(ti)) => {
                 let t = &self.tabs[*ti];
-                cx.emit(PaletteEvent::Tab { closed: t.closed, id: t.id })
+                cx.emit(PaletteEvent::Tab(t.target))
             }
             None => {}
         }
@@ -408,6 +416,17 @@ impl CommandPalette {
     }
 }
 
+/// Formats icon, label and secondary detail for a tab-search row outside the render loop.
+fn tab_row_parts(t: &TabEntry) -> (L, String, SharedString) {
+    if t.is_group {
+        (L::Layers, t.label.clone(), format!("Grupo cerrado · {}", t.detail).into())
+    } else if t.closed {
+        (L::RotateCcw, t.label.clone(), format!("{} · {}", crate::t!("Kapatıldı"), t.detail).into())
+    } else {
+        (L::PanelTop, t.label.clone(), t.detail.clone().into())
+    }
+}
+
 impl Render for CommandPalette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
@@ -436,12 +455,8 @@ impl Render for CommandPalette {
                     rf_core::history::display_name(&path),
                     path.to_string_lossy().into_owned().into(),
                 ),
-                // (a closed tab says so before its place)
-                Row::Tab(ti) => {
-                    let t = &self.tabs[ti];
-                    let detail = if t.closed { format!("{} · {}", crate::t!("Kapatıldı"), t.detail) } else { t.detail.clone() };
-                    (if t.closed { L::RotateCcw } else { L::PanelTop }, t.label.clone(), detail.into())
-                }
+                // (a closed tab or closed group says so before its place)
+                Row::Tab(ti) => tab_row_parts(&self.tabs[ti]),
             };
             list = list.child(self.row(ix, icon, label, keys, &p, cx));
             ix += 1;
@@ -545,8 +560,14 @@ mod tests {
 
     #[test]
     fn the_tab_search_finds_a_tab_by_its_name_or_place_open_ones_first() {
-        use super::{TabEntry, filter_tabs};
-        let t = |label: &str, detail: &str, closed: bool, id: usize| TabEntry { label: label.into(), detail: detail.into(), closed, id };
+        use super::{TabEntry, TabEntryTarget, filter_tabs};
+        let t = |label: &str, detail: &str, closed: bool, id: usize| TabEntry {
+            label: label.into(),
+            detail: detail.into(),
+            closed,
+            is_group: false,
+            target: if closed { TabEntryTarget::ClosedGroup(id as u64) } else { TabEntryTarget::Open(id) },
+        };
         let tabs = vec![t("Downloads", "C:/Users/u/Downloads", false, 0), t("Projects", "D:/Work/Projects", false, 1), t("Downloads", "E:/Old/Downloads", true, 0)];
         assert_eq!(filter_tabs(&tabs, ""), vec![Row::Tab(0), Row::Tab(1), Row::Tab(2)], "all, open ones first");
         assert_eq!(filter_tabs(&tabs, "down"), vec![Row::Tab(0), Row::Tab(2)], "the open one before the closed one of the same name");

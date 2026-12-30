@@ -59,6 +59,7 @@ mod archive_view;
 mod bookmarks;
 mod bulk_rename;
 mod calc;
+mod closed_tabs;
 mod command_palette;
 mod conflict_dialog;
 mod ctx_menu;

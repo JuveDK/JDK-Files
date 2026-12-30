@@ -157,8 +157,9 @@ impl Item {
         Item::Sub { hint: None, mnemonic: None, label: label.into(), icon, items: Sub::Items(Rc::new(items)), click: Some(Rc::new(run)) }
     }
     pub fn hint(mut self, h: impl Into<SharedString>) -> Self {
-        if let Item::Action { hint, .. } = &mut self {
-            *hint = Some(h.into());
+        match &mut self {
+            Item::Action { hint, .. } | Item::Sub { hint, .. } => *hint = Some(h.into()),
+            Item::Separator | Item::Pair { .. } | Item::Preview(_) => {}
         }
         self
     }
@@ -421,37 +422,43 @@ fn bypass_radial_modifier() -> bool {
 
 /// Opens `menu` at `pos` (window coordinates), replacing any open menu.
 pub fn show(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
-    show_ex(menu, pos, None, false, false, None, 0., window, cx)
+    show_ex(menu, pos, None, false, false, None, 0., true, window, cx)
 }
 
 /// Opens a file-list context menu with Explorer-style icons when its theme is enabled.
 pub fn show_context(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     let explorer_context = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-    show_ex(menu, pos, None, explorer_context, false, None, 0., window, cx)
+    show_ex(menu, pos, None, explorer_context, false, None, 0., true, window, cx)
 }
 
 /// [`show_context`] with the lazy submenu `hold` held back from the start (see [`MenuView::hold_back`]): taken out before the menu's
 /// window is made, so the window does not open with the row's height and then shrink (issue 368).
 pub fn show_context_holding(menu: Menu, pos: Point<Pixels>, hold: &'static str, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     let explorer_context = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-    show_ex(menu, pos, None, explorer_context, false, Some(hold), 0., window, cx)
+    show_ex(menu, pos, None, explorer_context, false, Some(hold), 0., true, window, cx)
 }
 
 /// Opens a file-list context menu with the original app icons.
 pub fn show_context_original_icons(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     let explorer_context = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-    show_ex(menu, pos, None, explorer_context, true, None, 0., window, cx)
+    show_ex(menu, pos, None, explorer_context, true, None, 0., true, window, cx)
 }
 
 /// Desktop menus match the Dock's glass in Automatic mode, even when their own window has no glass.
 pub fn show_on_glass(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
-    show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, 0., window, cx)
+    show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, 0., true, window, cx)
 }
 
 /// [`show`] at least `width` wide: a menu of long names (Windows Terminal's profiles, "Developer Command Prompt for VS 18") that
 /// the usual width would cut short. Its submenus are as wide.
 pub fn show_wide(menu: Menu, pos: Point<Pixels>, width: f32, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
-    show_ex(menu, pos, None, false, false, None, width, window, cx)
+    show_ex(menu, pos, None, false, false, None, width, true, window, cx)
+}
+
+/// Opens `menu` strictly as a scrollable Fluent list dropdown (never redirected to the Radial HUD),
+/// ideal for toolbar/titlebar dropdown panels such as the grouped Closed Tabs History menu.
+pub fn show_list_wide(menu: Menu, pos: Point<Pixels>, width: f32, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
+    show_ex(menu, pos, None, false, false, None, width, false, window, cx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -463,6 +470,7 @@ fn show_ex(
     original_icons: bool,
     hold: Option<&'static str>,
     min_w: f32,
+    allow_radial: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<MenuView> {
@@ -471,7 +479,7 @@ fn show_ex(
     }
     crate::radial_menu::close(cx);
     let material = cx.global::<crate::settings::Settings>().menu_material;
-    let radial_on = cx.global::<crate::settings::Settings>().context_menu_radial && !bypass_radial_modifier();
+    let radial_on = allow_radial && cx.global::<crate::settings::Settings>().context_menu_radial && !bypass_radial_modifier();
     let auto_liquid = auto_liquid.unwrap_or_else(|| crate::glass::liquid(crate::look::window::hwnd_of(window)));
     let (liquid, background) = material.resolve(auto_liquid, explorer_context, crate::settings::materials_available(), crate::settings::glass_available());
     let restore = window.focused(cx);

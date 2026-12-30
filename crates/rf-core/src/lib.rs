@@ -2,6 +2,7 @@
 
 pub mod audio_dsp;
 pub mod cliphist;
+pub mod closed_tabs;
 pub mod ical;
 pub mod addrcmd;
 pub mod entry;

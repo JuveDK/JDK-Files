@@ -779,7 +779,6 @@ pub struct Workspace {
     /// Compact overlay (small, always-on-top window): the placement to restore on exit.
     compact: Option<CompactRestore>,
     active: usize,
-    closed: Vec<Location>,
     places: Entity<Places>,
     images: Entity<ImageCache>,
     ops: Entity<crate::status_center::Ops>,
@@ -2579,7 +2578,12 @@ impl Workspace {
         window.on_window_should_close(cx, move |window, cx| {
             note_close_asked();
             if let Some(ws) = ws.upgrade() {
-                timed_close_step("saving the session and the settings", || ws.update(cx, |w, cx| w.save_session(window, cx)));
+                timed_close_step("saving the session and the settings", || {
+                    ws.update(cx, |w, cx| {
+                        w.record_closing_window_if_others_open(cx);
+                        w.save_session(window, cx);
+                    })
+                });
             }
             timed_close_step("releasing the preview host", || Self::release_preview_host(window));
             true
@@ -2597,7 +2601,6 @@ impl Workspace {
         let mut this = Self {
             tabs: Vec::new(),
             active: 0,
-            closed: Vec::new(),
             places,
             images,
             ops,
@@ -3623,6 +3626,241 @@ impl Workspace {
         }
     }
 
+    /// Captures a closed-tab snapshot (including split pane and custom name).
+    fn snapshot_tab(tab: &Tab, cx: &App) -> crate::closed_tabs::ClosedTab {
+        let left = session_text(tab.left.read(cx).location());
+        let title = tab.name.clone().unwrap_or_else(|| tab.view().read(cx).title(cx));
+        let right = tab.right.as_ref().map(|r| (session_text(r.read(cx).location()), tab.right_active));
+        crate::closed_tabs::ClosedTab {
+            left,
+            title,
+            right,
+            custom_name: tab.name.clone(),
+        }
+    }
+
+    /// Records all tabs of this window as a closed group when closing one window while another stays open.
+    fn record_closing_window_if_others_open(&self, cx: &App) {
+        if self.picker.is_some() || self.tabs.is_empty() {
+            return;
+        }
+        let live_windows = cx
+            .try_global::<OpenWorkspaces>()
+            .map_or(0, |ow| ow.0.iter().filter(|(_, w)| w.upgrade().is_some()).count());
+        if live_windows <= 1 {
+            return;
+        }
+        let snaps: Vec<_> = self.tabs.iter().map(|t| Self::snapshot_tab(t, cx)).collect();
+        crate::closed_tabs::record_group(
+            crate::closed_tabs::ClosedGroupKind::ClosedWindow,
+            self.session_name.clone(),
+            snaps,
+        );
+    }
+
+    /// Restores a single closed tab snapshot (exact single/dual pane layout + custom name).
+    fn restore_closed_tab(&mut self, snap: &crate::closed_tabs::ClosedTab, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.tabs.len();
+        let prev_single = std::mem::replace(&mut self.single_pane_once, true);
+        self.open_tab(session_place(&snap.left), window, cx);
+        self.single_pane_once = prev_single;
+        if self.tabs.len() > before {
+            let ix = self.tabs.len() - 1;
+            if let Some((right_loc, right_active)) = &snap.right {
+                self.open_second_pane(ix, session_place(right_loc), *right_active, window, cx);
+            }
+            if let Some(name) = &snap.custom_name {
+                self.tabs[ix].name = Some(name.clone());
+            }
+        }
+    }
+
+    /// Restores a closed entry: opens 1 tab if it was a single tab, or ALL tabs in visual order if it was a group.
+    fn restore_closed_group(&mut self, group: crate::closed_tabs::ClosedTabGroup, window: &mut Window, cx: &mut Context<Self>) {
+        for snap in &group.tabs {
+            self.restore_closed_tab(snap, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Reopens the most recently closed tab OR the most recently closed group of tabs (`Ctrl+Shift+T`).
+    fn reopen_last_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(group) = crate::closed_tabs::pop_latest() {
+            self.restore_closed_group(group, window, cx);
+        }
+    }
+
+    /// Reopens a specific closed group (all its tabs) by ID.
+    fn reopen_closed_group_by_id(&mut self, group_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(group) = crate::closed_tabs::take_group(group_id) {
+            self.restore_closed_group(group, window, cx);
+        }
+    }
+
+    /// Reopens one individual tab from inside a closed group.
+    fn reopen_closed_tab_from_group(&mut self, group_id: u64, tab_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = crate::closed_tabs::take_tab(group_id, tab_ix) {
+            self.restore_closed_tab(&tab, window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Dynamic label for the "Reopen closed tab / group" action based on what sits at the top of the stack.
+    fn reopen_action_label() -> String {
+        match crate::closed_tabs::latest() {
+            Some(group) if group.is_group() => format!("Volver a abrir grupo cerrado ({} pestañas)", group.tab_count()),
+            _ => t!("Kapatılan sekmeyi yeniden aç").to_string(),
+        }
+    }
+
+    fn closed_tab_icon(left: &str) -> crate::fluent_menu::MenuIcon {
+        if left.is_empty() {
+            crate::fluent_menu::MenuIcon::Lucide(L::House)
+        } else {
+            crate::fluent_menu::MenuIcon::Lucide(L::Folder)
+        }
+    }
+
+    fn build_closed_tab_child_item(
+        me: WeakEntity<Self>,
+        gid: u64,
+        tab_ix: usize,
+        tab: &crate::closed_tabs::ClosedTab,
+    ) -> crate::fluent_menu::Item {
+        let hint: SharedString = if tab.left.is_empty() {
+            "Inicio".into()
+        } else {
+            crate::closed_tabs::compact_path(&tab.left, 28).into()
+        };
+        crate::fluent_menu::Item::action(
+            SharedString::from(tab.display_title().to_owned()),
+            Self::closed_tab_icon(&tab.left),
+            move |w, cx| {
+                let _ = me.update(cx, |ws, cx| ws.reopen_closed_tab_from_group(gid, tab_ix, w, cx));
+            },
+        )
+        .hint(hint)
+    }
+
+    fn build_closed_history_group_item(
+        me: WeakEntity<Self>,
+        group: &crate::closed_tabs::ClosedTabGroup,
+        now: i64,
+    ) -> Option<crate::fluent_menu::Item> {
+        use crate::fluent_menu::{Item, MenuIcon};
+        let gid = group.id;
+        let age = crate::closed_tabs::relative_time_es(group.closed_at_ms, now);
+        if group.is_group() {
+            let mut children = Vec::with_capacity(group.tabs.len() + 2);
+            let me_all = me.clone();
+            children.push(Item::action(
+                format!("Abrir todas las pestañas ({})", group.tab_count()),
+                MenuIcon::Lucide(L::RotateCcw),
+                move |w, cx| {
+                    let _ = me_all.update(cx, |ws, cx| ws.reopen_closed_group_by_id(gid, w, cx));
+                },
+            ));
+            children.push(Item::Separator);
+            children.extend(
+                group
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(tab_ix, tab)| Self::build_closed_tab_child_item(me.clone(), gid, tab_ix, tab)),
+            );
+            return Some(
+                Item::sub_click(group.heading_es(), MenuIcon::Lucide(L::Layers), children, move |w, cx| {
+                    let _ = me.update(cx, |ws, cx| ws.reopen_closed_group_by_id(gid, w, cx));
+                })
+                .hint(age),
+            );
+        }
+        let tab = group.tabs.first()?;
+        let hint = if tab.left.is_empty() {
+            age
+        } else {
+            format!("{} · {age}", crate::closed_tabs::compact_path(&tab.left, 22))
+        };
+        Some(
+            Item::action(
+                SharedString::from(tab.display_title().to_owned()),
+                Self::closed_tab_icon(&tab.left),
+                move |w, cx| {
+                    let _ = me.update(cx, |ws, cx| ws.reopen_closed_group_by_id(gid, w, cx));
+                },
+            )
+            .hint(hint),
+        )
+    }
+
+    /// Builds the grouped closed-tab history menu items (recent single tabs and expandable groups).
+    fn closed_history_items(&self, cx: &Context<Self>) -> Vec<crate::fluent_menu::Item> {
+        use crate::fluent_menu::{Item, MenuIcon};
+        let groups = crate::closed_tabs::snapshot();
+        if groups.is_empty() {
+            return vec![
+                Item::action("No hay pestañas cerradas recientes", MenuIcon::Lucide(L::Clock), |_, _| {}).enabled(false),
+            ];
+        }
+        let me = cx.entity().downgrade();
+        let now = crate::closed_tabs::now_ms();
+        let mut items: Vec<Item> = groups
+            .iter()
+            .take(15)
+            .filter_map(|group| Self::build_closed_history_group_item(me.clone(), group, now))
+            .collect();
+        items.push(Item::Separator);
+        items.push(Item::action("Limpiar historial de pestañas", MenuIcon::Lucide(L::Trash), move |_, cx| {
+            crate::closed_tabs::clear();
+            let _ = me.update(cx, |_, cx| cx.notify());
+        }));
+        items
+    }
+
+    fn append_closed_palette_group(
+        out: &mut Vec<crate::command_palette::TabEntry>,
+        group: &crate::closed_tabs::ClosedTabGroup,
+    ) {
+        use crate::command_palette::{TabEntry, TabEntryTarget};
+        if group.is_group() {
+            out.push(TabEntry {
+                label: group.heading_es(),
+                detail: group.preview_summary(3),
+                closed: true,
+                is_group: true,
+                target: TabEntryTarget::ClosedGroup(group.id),
+            });
+        }
+        out.extend(group.tabs.iter().enumerate().map(|(tab_ix, tab)| TabEntry {
+            label: tab.display_title().to_owned(),
+            detail: tab.left.clone(),
+            closed: true,
+            is_group: false,
+            target: if group.is_group() {
+                TabEntryTarget::ClosedTab { group_id: group.id, tab_ix }
+            } else {
+                TabEntryTarget::ClosedGroup(group.id)
+            },
+        }));
+    }
+
+    /// Shows the grouped closed-tabs history dropdown as a clean scrollable list menu.
+    fn show_closed_tabs_menu(&mut self, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{Item, Menu, MenuIcon};
+        let me = cx.entity().downgrade();
+        let has_closed = !crate::closed_tabs::is_empty();
+        let mut items = vec![
+            Item::action(Self::reopen_action_label(), MenuIcon::Lucide(L::RotateCcw), move |w, cx| {
+                let _ = me.update(cx, |ws, cx| ws.reopen_last_closed(w, cx));
+            })
+            .hint("Ctrl+Shift+T")
+            .enabled(has_closed),
+            Item::Separator,
+        ];
+        items.extend(self.closed_history_items(cx));
+        crate::fluent_menu::show_list_wide(Menu { quick: Vec::new(), items }, pos, 330., window, cx);
+    }
+
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         // The index comes from the tab strip as it was last drawn: a second quick click on a close button (or a middle click) can arrive
         // before the strip is drawn again, naming a tab that is already gone ("removal index (is 2) should be < len (is 2)", a panic in
@@ -3645,17 +3883,20 @@ impl Workspace {
             // the window can stay, its tab going Home (issue 456); a Home tab stays as it is
             if cx.global::<crate::settings::Settings>().last_tab_close == crate::settings::LastTabClose::Home {
                 if !matches!(self.active_tab().read(cx).location(), Location::Home) {
+                    let snap = Self::snapshot_tab(&self.tabs[ix], cx);
+                    crate::closed_tabs::record_single(snap);
                     self.navigate(Location::Home, window, cx);
                 }
                 return;
             }
+            self.record_closing_window_if_others_open(cx);
             self.save_session(window, cx);
             Self::release_preview_host(window);
             window.remove_window();
             return;
         }
         let tab = self.tabs.remove(ix);
-        self.closed.push(tab.view().read(cx).location().clone());
+        crate::closed_tabs::record_single(Self::snapshot_tab(&tab, cx));
         let next = if self.active > ix || self.active >= self.tabs.len() {
             self.active.saturating_sub(1)
         } else {
@@ -3686,19 +3927,21 @@ impl Workspace {
     }
 
     /// Opens the saved session `name` in this window: its tabs (with their split panes and its active tab) take the place of the ones
-    /// that were open, which go to the closed tabs (Ctrl+Shift+T brings them back).
+    /// that were open, which go to the closed tabs as one group (Ctrl+Shift+T brings them all back).
     fn take_named_session(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(named) = cx.global::<crate::settings::Settings>().saved_sessions.iter().find(|s| s.name == name).cloned() else { return };
         let old = self.tabs.len();
+        let prev_session = self.session_name.clone();
         self.append_session_tabs(&named.tabs, &named.panes, window, cx);
         if self.tabs.len() == old {
             // (a session with no tab leaves the window as it is)
             return;
         }
+        let batch: Vec<_> = (0..old).map(|i| Self::snapshot_tab(&self.tabs[i], cx)).collect();
         for i in (0..old).rev() {
-            let tab = self.tabs.remove(i);
-            self.closed.push(tab.view().read(cx).location().clone());
+            self.tabs.remove(i);
         }
+        crate::closed_tabs::record_group(crate::closed_tabs::ClosedGroupKind::ReplacedSession, prev_session, batch);
         self.apply_marks(0, &named.marks);
         self.tab_scrolled_to = None;
         self.session_name = Some(named.name.clone());
@@ -3709,10 +3952,12 @@ impl Workspace {
     fn close_other_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let keep = self.active;
         let keep_left = self.tabs[keep].left.clone();
-        for i in others_to_close(&self.pinned_flags(), keep).into_iter().rev() {
-            let tab = self.tabs.remove(i);
-            self.closed.push(tab.view().read(cx).location().clone());
+        let indices = others_to_close(&self.pinned_flags(), keep);
+        let batch: Vec<_> = indices.iter().map(|&i| Self::snapshot_tab(&self.tabs[i], cx)).collect();
+        for i in indices.into_iter().rev() {
+            self.tabs.remove(i);
         }
+        crate::closed_tabs::record_group(crate::closed_tabs::ClosedGroupKind::OtherTabs, None, batch);
         self.tab_scrolled_to = None;
         // (the pinned tabs that stay are in front of it)
         let ix = self.tabs.iter().position(|t| t.left == keep_left).unwrap_or(0);
@@ -3741,36 +3986,37 @@ impl Workspace {
         }
     }
 
-    /// Closes every tab and leaves one at Home (the closed ones can be reopened, Ctrl+Shift+T).
+    /// Closes every tab and leaves one at Home (the closed ones can be reopened as a group, Ctrl+Shift+T).
     fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let old = self.tabs.len();
         self.open_tab(Location::Home, window, cx);
         let home = self.tabs.last().map(|t| t.left.clone());
         // (the new tab is the last one; pinned tabs stay)
-        for i in (0..old.min(self.tabs.len().saturating_sub(1))).rev() {
-            if self.tabs[i].pinned {
-                continue;
-            }
-            let tab = self.tabs.remove(i);
-            self.closed.push(tab.view().read(cx).location().clone());
+        let limit = old.min(self.tabs.len().saturating_sub(1));
+        let indices: Vec<usize> = (0..limit).filter(|&i| !self.tabs[i].pinned).collect();
+        let batch: Vec<_> = indices.iter().map(|&i| Self::snapshot_tab(&self.tabs[i], cx)).collect();
+        for i in indices.into_iter().rev() {
+            self.tabs.remove(i);
         }
+        crate::closed_tabs::record_group(crate::closed_tabs::ClosedGroupKind::AllTabs, None, batch);
         self.tab_scrolled_to = None;
         let ix = self.tabs.iter().position(|t| Some(&t.left) == home.as_ref()).unwrap_or(0);
         self.activate(ix, window, cx);
     }
 
     /// Closes the tabs that show what another tab shows (discussion 853, "Close duplicated tabs"): see [`duplicate_tabs`]. They can be
-    /// reopened as any closed tab.
+    /// reopened as a group.
     fn close_duplicate_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let gone = self.duplicates_to_close(cx);
         if gone.is_empty() {
             return;
         }
         let active_left = self.tabs[self.active].left.clone();
+        let batch: Vec<_> = gone.iter().map(|&i| Self::snapshot_tab(&self.tabs[i], cx)).collect();
         for i in gone.into_iter().rev() {
-            let tab = self.tabs.remove(i);
-            self.closed.push(tab.view().read(cx).location().clone());
+            self.tabs.remove(i);
         }
+        crate::closed_tabs::record_group(crate::closed_tabs::ClosedGroupKind::DuplicateTabs, None, batch);
         self.tab_scrolled_to = None;
         let ix = self.tabs.iter().position(|t| t.left == active_left).unwrap_or(0);
         self.activate(ix, window, cx);
@@ -3788,10 +4034,17 @@ impl Workspace {
 
     fn close_tabs_to_side(&mut self, ix: usize, right: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(keep_left) = self.tabs.get(ix).map(|t| t.left.clone()) else { return };
-        for i in side_to_close(&self.pinned_flags(), ix, right).into_iter().rev() {
-            let tab = self.tabs.remove(i);
-            self.closed.push(tab.view().read(cx).location().clone());
+        let indices = side_to_close(&self.pinned_flags(), ix, right);
+        let batch: Vec<_> = indices.iter().map(|&i| Self::snapshot_tab(&self.tabs[i], cx)).collect();
+        for i in indices.into_iter().rev() {
+            self.tabs.remove(i);
         }
+        let kind = if right {
+            crate::closed_tabs::ClosedGroupKind::RightTabs
+        } else {
+            crate::closed_tabs::ClosedGroupKind::LeftTabs
+        };
+        crate::closed_tabs::record_group(kind, None, batch);
         self.tab_scrolled_to = None;
         let ix = self.tabs.iter().position(|t| t.left == keep_left).unwrap_or(0);
         self.activate(ix, window, cx);
@@ -3945,13 +4198,23 @@ impl Workspace {
             Item::action(t!("Tüm sekmeleri kapat"), MenuIcon::None, act(|ws, _, w, cx| ws.close_all_tabs(w, cx))),
             Item::action(t!("Sekmeyi kapat"), MenuIcon::Lucide(L::X), act(|ws, ix, w, cx| ws.close_tab(ix, w, cx))).hint("Ctrl+W").enabled(!is_pinned),
             Item::Separator,
-            Item::action(t!("Kapatılan sekmeyi yeniden aç"), MenuIcon::Lucide(L::RotateCcw), act(|ws, _, w, cx| {
-                if let Some(loc) = ws.closed.pop() {
-                    ws.open_tab(loc, w, cx);
-                }
+            Item::action(Self::reopen_action_label(), MenuIcon::Lucide(L::RotateCcw), act(|ws, _, w, cx| {
+                ws.reopen_last_closed(w, cx);
             }))
             .hint("Ctrl+Shift+T")
-            .enabled(!self.closed.is_empty()),
+            .enabled(!crate::closed_tabs::is_empty()),
+            Item::sub(
+                {
+                    let n = crate::closed_tabs::group_count();
+                    if n > 0 {
+                        format!("Historial de pestañas cerradas ({n})")
+                    } else {
+                        "Historial de pestañas cerradas".to_string()
+                    }
+                },
+                MenuIcon::Lucide(L::Clock),
+                self.closed_history_items(cx),
+            ),
             Item::Separator,
             Item::action(t!("Oturumu kaydet…"), MenuIcon::Lucide(L::Save), act(|ws, _, w, cx| ws.save_named_session(w, cx))),
         ];
@@ -4251,23 +4514,25 @@ impl Workspace {
             PaletteMode::Commands { with_folders: false } => Vec::new(),
             _ => crate::folder_history::snapshot(),
         };
-        // the tab search: this window's open tabs, then the closed ones, the last closed first
+        // the tab search: this window's open tabs, then recent closed groups and closed tabs (newest first)
         let tabs = if mode == PaletteMode::Tabs {
-            use crate::command_palette::TabEntry;
+            use crate::command_palette::{TabEntry, TabEntryTarget};
             let open = self.tabs.iter().enumerate().map(|(i, t)| {
                 let v = t.view().read(cx);
                 let detail = v.location().path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-                TabEntry { label: v.title(cx), detail, closed: false, id: i }
+                TabEntry {
+                    label: v.title(cx),
+                    detail,
+                    closed: false,
+                    is_group: false,
+                    target: TabEntryTarget::Open(i),
+                }
             });
-            // a closed tab's name goes through the translation as an open tab's does (`FolderView::title`): `Location::title` is
-            // Turkish, so a closed Home tab read "Ana Sayfa" in the English interface
-            let closed = self.closed.iter().enumerate().rev().take(30).map(|(i, loc)| TabEntry {
-                label: crate::i18n::td(&loc.title()),
-                detail: loc.path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
-                closed: true,
-                id: i,
-            });
-            open.chain(closed).collect()
+            let mut closed_entries = Vec::new();
+            for group in crate::closed_tabs::snapshot().into_iter().take(20) {
+                Self::append_closed_palette_group(&mut closed_entries, &group);
+            }
+            open.chain(closed_entries).collect()
         } else {
             Vec::new()
         };
@@ -4286,16 +4551,16 @@ impl Workspace {
                         this.navigate(loc, window, cx);
                     }
                 }
-                PaletteEvent::Tab { closed: false, id } => {
+                PaletteEvent::Tab(crate::command_palette::TabEntryTarget::Open(id)) => {
                     if *id < this.tabs.len() {
                         this.activate(*id, window, cx);
                     }
                 }
-                PaletteEvent::Tab { closed: true, id } => {
-                    if *id < this.closed.len() {
-                        let loc = this.closed.remove(*id);
-                        this.open_tab(loc, window, cx);
-                    }
+                PaletteEvent::Tab(crate::command_palette::TabEntryTarget::ClosedGroup(gid)) => {
+                    this.reopen_closed_group_by_id(*gid, window, cx);
+                }
+                PaletteEvent::Tab(crate::command_palette::TabEntryTarget::ClosedTab { group_id, tab_ix }) => {
+                    this.reopen_closed_tab_from_group(*group_id, *tab_ix, window, cx);
                 }
             }
             cx.notify();
@@ -4742,6 +5007,24 @@ impl Workspace {
                 ));
             }
         }
+        items.push(Item::Separator);
+        items.push(
+            Item::action(Self::reopen_action_label(), MenuIcon::Lucide(L::RotateCcw), with(|ws, w, cx| ws.reopen_last_closed(w, cx)))
+                .hint("Ctrl+Shift+T")
+                .enabled(!crate::closed_tabs::is_empty()),
+        );
+        items.push(Item::sub(
+            {
+                let n = crate::closed_tabs::group_count();
+                if n > 0 {
+                    format!("Historial de pestañas cerradas ({n})")
+                } else {
+                    "Historial de pestañas cerradas".to_string()
+                }
+            },
+            MenuIcon::Lucide(L::Clock),
+            self.closed_history_items(cx),
+        ));
         items.push(Item::Separator);
         items.push(
             Item::action(t!("Kenar çubuğu"), MenuIcon::Lucide(L::PanelLeft), |w, cx| w.dispatch_action(Box::new(ToggleSidebar), cx))
@@ -5740,7 +6023,8 @@ impl Workspace {
         let (tabs, new_tab): (Option<AnyElement>, Option<AnyElement>) = if vertical_tabs {
             (None, None)
         } else {
-            let tab_strip_w = titlebar_tabs_width(self.viewport_w, session_label_width, control_margin);
+            // Leave room for the closed-tabs history button (30 px) and always-on-top button (30 px).
+            let tab_strip_w = (titlebar_tabs_width(self.viewport_w, session_label_width, control_margin) - 60.).max(TAB_MIN_W);
             let (tabs, plus) = self.render_top_tab_strip(p, tab_strip_w, control_margin, window, cx);
             (Some(tabs), Some(plus))
         };
@@ -5782,6 +6066,62 @@ impl Workspace {
                     .children(session_label)
                     .children(tabs)
                     .children(new_tab)
+                    .child({
+                        let latest = crate::closed_tabs::latest();
+                        let has_closed = latest.is_some();
+                        let tip: SharedString = match latest {
+                            Some(g) if g.is_group() => {
+                                format!("Historial de pestañas cerradas · Ctrl+Shift+T: volver a abrir {} ({} pestañas)", g.kind.label_es(), g.tab_count()).into()
+                            }
+                            Some(g) => {
+                                let name = g.tabs.first().map(|t| t.display_title()).unwrap_or("pestaña");
+                                format!("Historial de pestañas cerradas · Ctrl+Shift+T: volver a abrir «{name}»").into()
+                            }
+                            None => "Historial de pestañas cerradas (vacío)".into(),
+                        };
+                        div()
+                            .id("closed-tabs-history-btn")
+                            .role(Role::Button)
+                            .aria_label("Historial de pestañas cerradas")
+                            .relative()
+                            .flex_shrink_0()
+                            .ml(px(4.))
+                            .mb(px(3.))
+                            .size(px(26.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(theme::RADIUS_SM)
+                            .text_color(if has_closed { p.text_secondary } else { p.text_tertiary })
+                            .hover(|s| s.bg(p.hover))
+                            .when(!popups_open, |d| {
+                                d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+                            })
+                            .child(Icon::new(L::RotateCcw).size(px(14.)))
+                            .when(has_closed, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(4.))
+                                        .right(px(4.))
+                                        .size(px(5.))
+                                        .rounded_full()
+                                        .bg(p.accent),
+                                )
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.reopen_last_closed(window, cx);
+                                }),
+                            )
+                            .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                                let pos = point(px((f32::from(ev.position().x) - 120.).max(8.)), theme::titlebar_h());
+                                this.show_closed_tabs_menu(pos, window, cx);
+                            }))
+                    })
                     .child({
                         let pinned_top = Self::is_window_topmost(window);
                         div()
@@ -5863,6 +6203,20 @@ impl Workspace {
         };
         let search = icon_button("vtab-search", L::Search, t!("Sekmelerde ara"))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_palette(crate::command_palette::PaletteMode::Tabs, window, cx)));
+        let closed_hist = room_for_full.then(|| {
+            icon_button("vtab-closed-history", L::RotateCcw, "Historial de pestañas cerradas")
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.reopen_last_closed(window, cx);
+                    }),
+                )
+                .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                    let pos = point(px(f32::from(ev.position().x).max(8.)), theme::titlebar_h());
+                    this.show_closed_tabs_menu(pos, window, cx);
+                }))
+        });
         let collapse = room_for_full.then(|| {
             icon_button(
                 "vtab-collapse",
@@ -5881,6 +6235,7 @@ impl Workspace {
             .items_center()
             .when(!room_for_full, |d| d.justify_center())
             .child(search)
+            .children(closed_hist)
             .when(room_for_full, |d| d.child(div().flex_1()))
             .children(collapse);
         let new_tab = h_flex()
@@ -12119,9 +12474,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &SelectTab8, window, cx| this.select_tab_number(8, window, cx)))
             .on_action(cx.listener(|this, _: &SelectTab9, window, cx| this.select_tab_number(9, window, cx)))
             .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
-                if let Some(loc) = this.closed.pop() {
-                    this.open_tab(loc, window, cx);
-                }
+                this.reopen_last_closed(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusAddress, window, cx| this.begin_address_edit(window, cx)))
             .on_action(cx.listener(|this, _: &FocusNextPane, window, cx| this.cycle_focus(true, window, cx)))
