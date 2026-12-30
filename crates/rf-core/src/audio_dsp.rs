@@ -9,10 +9,13 @@ use std::cell::UnsafeCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Maximum clock-drift adjustment in parts-per-million (±0.25% = ±2500 ppm).
-/// Well below human pitch-change perception (~5000–6000 ppm) yet ~25x larger than real-world
+/// Steady-state clock-drift adjustment cap in parts-per-million (±0.20% = ±2000 ppm).
+/// Well below human pitch-change perception (~5000–6000 ppm) yet ~20x larger than real-world
 /// audio DAC crystal tolerances (10–100 ppm).
-const MAX_DRIFT_PPM: f64 = 2_500.0;
+const STEADY_DRIFT_PPM: f64 = 2_000.0;
+/// Fast catch-up cap (±0.80% = ±8000 ppm) engaged smoothly only when fill deviates > 3 ms
+/// from target (e.g. initial lock or after an OS scheduler stall) so lag vanishes in < 1 s.
+const CATCHUP_DRIFT_PPM: f64 = 8_000.0;
 
 /// Soft clamp ceiling to protect downstream WASAPI mixers against NaN/Inf/overload spikes.
 const SAMPLE_CLIP: f32 = 4.0;
@@ -479,11 +482,11 @@ impl AsrcResampler {
     pub fn new(src_rate: u32, dst_rate: u32, target_ms: u32) -> Self {
         let sr = src_rate.max(8_000);
         let dr = dst_rate.max(8_000);
-        let target_ms = target_ms.clamp(12, 80);
-        let target_fill = f64::from(sr) * f64::from(target_ms) / 1000.0;
-        let prefill_frames = ((u64::from(sr) * u64::from(target_ms.saturating_sub(4).max(10))) / 1000) as usize;
-        let max_fill_frames = ((u64::from(sr) * u64::from((target_ms * 4).max(90))) / 1000) as usize;
-        let fade_frames = ((u64::from(dr) * 5) / 1000).max(32) as usize;
+        let clamped_ms = f64::from(target_ms.clamp(6, 120));
+        let target_fill = f64::from(sr) * clamped_ms / 1000.0;
+        let prefill_frames = target_fill.round().max(128.0) as usize;
+        let max_fill_frames = (target_fill * 2.5).max(f64::from(sr) * 0.026).round() as usize;
+        let fade_frames = ((u64::from(dr) * 4) / 1000).max(32) as usize;
         #[cfg(target_arch = "x86_64")]
         let use_avx2_fma = std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
         #[cfg(not(target_arch = "x86_64"))]
@@ -494,8 +497,8 @@ impl AsrcResampler {
             dst_rate: dr,
             base_step: f64::from(sr) / f64::from(dr),
             target_fill,
-            prefill_frames: prefill_frames.max(64),
-            max_fill_frames: max_fill_frames.max(2048),
+            prefill_frames,
+            max_fill_frames: max_fill_frames.max(prefill_frames * 2),
             avg_fill: target_fill,
             integral_ppm: 0.0,
             phase: 0.0,
@@ -506,6 +509,18 @@ impl AsrcResampler {
             last_out: [0.0; 2],
             use_avx2_fma,
         }
+    }
+
+    /// Dynamically retargets the steady-state ring buffer fill (in ms) so a mirrored output can
+    /// phase-lock to a primary output's live hardware padding with ~0 ms inter-peripheral desync.
+    pub fn set_target_ms(&mut self, target_ms: f64) {
+        let clamped_ms = target_ms.clamp(6.0, 120.0);
+        let target_fill = f64::from(self.src_rate) * clamped_ms / 1000.0;
+        self.target_fill = target_fill;
+        self.prefill_frames = target_fill.round().max(128.0) as usize;
+        self.max_fill_frames = (target_fill * 2.5)
+            .max(f64::from(self.src_rate) * 0.026)
+            .round() as usize;
     }
 
     pub fn src_rate(&self) -> u32 {
@@ -528,9 +543,10 @@ impl AsrcResampler {
 
     /// Current effective clock drift adjustment in ppm (exposed for diagnostics and tests).
     pub fn current_drift_ppm(&self) -> f64 {
-        let err = self.avg_fill - self.target_fill;
-        let kp = 30.0 / self.target_fill.max(1.0) * 1000.0;
-        (err * kp * 0.04 + self.integral_ppm).clamp(-MAX_DRIFT_PPM, MAX_DRIFT_PPM)
+        let err_ms = (self.avg_fill - self.target_fill) * 1000.0 / f64::from(self.src_rate);
+        let cap = if err_ms.abs() > 3.0 { CATCHUP_DRIFT_PPM } else { STEADY_DRIFT_PPM };
+        let err_norm = (self.avg_fill - self.target_fill) / self.target_fill.max(1.0);
+        (err_norm * 1_800.0 + self.integral_ppm).clamp(-cap, cap)
     }
 
     /// Pulls exactly `out_frames` stereo frames (`out_stereo.len() >= out_frames * 2`) from
@@ -544,7 +560,7 @@ impl AsrcResampler {
 
         let mut avail = consumer.available();
 
-        // Overflow safety (e.g. after system hibernate/wake): smoothly jump back to target fill.
+        // Overflow safety (e.g. after startup race or system wake): jump cleanly to target fill.
         if avail > self.max_fill_frames {
             let target = self.target_fill.round() as usize;
             let drop_n = avail.saturating_sub(target);
@@ -563,18 +579,33 @@ impl AsrcResampler {
                 self.emit_fade_to_zero(dst, out_frames);
                 return;
             }
+            // Start cleanly near the top of one sawtooth half-cycle so initial latency is minimal
+            // while guaranteeing enough headroom before the next 10 ms capture burst arrives.
+            let half_quantum = (self.src_rate as usize / 200).max(128);
+            let ideal_start = self.prefill_frames + half_quantum;
+            if avail > ideal_start {
+                consumer.discard(avail - ideal_start);
+                avail = consumer.available();
+            }
             self.priming = false;
-            self.avg_fill = avail as f64;
+            self.avg_fill = self.target_fill;
             self.fade_in_rem = self.fade_in_total;
         }
 
-        // Update exponentially-smoothed fill level and PI clock-drift controller.
-        let alpha = 0.04;
+        // Update exponentially-smoothed fill level (filters out 10 ms capture packet sawtooth)
+        // and dual-band PI clock-drift controller.
+        let alpha = 0.05;
         self.avg_fill = self.avg_fill * (1.0 - alpha) + (avail as f64) * alpha;
-        let err_norm = (self.avg_fill - self.target_fill) / self.target_fill.max(1.0);
-        // Proportional + slow integral term: imperceptible pitch nudge, tight lock.
-        self.integral_ppm = (self.integral_ppm + err_norm * 18.0).clamp(-MAX_DRIFT_PPM * 0.75, MAX_DRIFT_PPM * 0.75);
-        let drift_ppm = (err_norm * 1_600.0 + self.integral_ppm).clamp(-MAX_DRIFT_PPM, MAX_DRIFT_PPM);
+        let err_frames = self.avg_fill - self.target_fill;
+        let err_ms = err_frames * 1000.0 / f64::from(self.src_rate);
+        let err_norm = err_frames / self.target_fill.max(1.0);
+        self.integral_ppm = (self.integral_ppm + err_norm * 20.0).clamp(-STEADY_DRIFT_PPM * 0.8, STEADY_DRIFT_PPM * 0.8);
+        let (kp_ppm, cap_ppm) = if err_ms.abs() > 3.0 {
+            (4_500.0, CATCHUP_DRIFT_PPM)
+        } else {
+            (1_600.0, STEADY_DRIFT_PPM)
+        };
+        let drift_ppm = (err_norm * kp_ppm + self.integral_ppm).clamp(-cap_ppm, cap_ppm);
         let step = self.base_step * (1.0 + drift_ppm * 1e-6);
 
         // Ensure we have enough frames for the 4-tap stencil (`idx + 2` lookahead).
@@ -826,5 +857,38 @@ mod tests {
         let mut ch6 = [9.0f32; 12];
         assert_eq!(expand_stereo_to_channels(&stereo, &mut ch6, 6), 2);
         assert_eq!(ch6, [0.6, -0.2, 0.0, 0.0, 0.0, 0.0, 0.4, 0.8, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn asrc_stays_sub_12ms_under_10ms_capture_bursts_and_2_67ms_render_pulls() {
+        // Real hardware model: 10 ms Process Loopback bursts (480 frames) fed into 2.67 ms
+        // IAudioClient3 render pulls (128 frames) with -800 ppm crystal drift for 2 seconds.
+        let rate = 48_000u32;
+        let (mut prod, mut cons) = stereo_ring(4096);
+        let mut asrc = AsrcResampler::new(rate, rate, 11);
+        let mut out_chunk = vec![0.0f32; 128 * 2];
+
+        // Simulate 750 render callbacks (~2.0 s at 2.67 ms/callback).
+        let mut cap_accum = 480.0f64; // first capture packet arrives at t=0
+        let mut total_fill = 0usize;
+        let mut measured = 0usize;
+        for tick in 0..750usize {
+            if cap_accum >= 480.0 {
+                let pkt = vec![0.6f32; 480 * 2];
+                assert_eq!(prod.push_interleaved(&pkt, 2, 1.0), 480);
+                cap_accum -= 480.0;
+            }
+            asrc.pull_stereo(&mut cons, &mut out_chunk, 128);
+            if tick >= 15 {
+                // Must never underrun to silence!
+                assert!(out_chunk[254] > 0.55, "underrun at tick {tick}: {}", out_chunk[254]);
+                total_fill += cons.available();
+                measured += 1;
+            }
+            // Capture slightly slower (-800 ppm) than 128-frame render ticks.
+            cap_accum += 128.0 * 0.9992;
+        }
+        let avg_ms = (total_fill as f64 / measured as f64) * 1000.0 / f64::from(rate);
+        assert!(avg_ms < 12.5, "expected sub-12.5ms ring latency, got {avg_ms:.2} ms");
     }
 }

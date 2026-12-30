@@ -118,31 +118,31 @@ mod wasapi {
     use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::Media::Audio::{
         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-        AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioClock,
-        IAudioRenderClient, IAudioSessionControl, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
-        WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
+        AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioClient3,
+        IAudioClock, IAudioRenderClient, IAudioSessionControl, IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume,
+        MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
     };
     use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Threading::{
         CreateEventW, GetCurrentThread, SetEvent, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL, WaitForMultipleObjects,
     };
-    use windows::core::{GUID, PCSTR, PCWSTR};
+    use windows::core::{GUID, Interface, PCSTR, PCWSTR};
 
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
     /// Healthy primary shared buffer duration (80 ms): immune to decoder/OS scheduling jitter.
     const BUFFER_HNS: i64 = 800_000;
-    /// Event-driven secondary mirror render buffer (40 ms).
-    const MIRROR_BUFFER_HNS: i64 = 400_000;
-    /// Steady-state ASRC target fill for secondary mirrors (24 ms).
-    const MIRROR_ASRC_TARGET_MS: u32 = 24;
+    /// Tight active primary fill ceiling when simultaneous mirrors are active (30 ms -> crisp response + phase lock).
+    const PRIMARY_SYNC_QUEUE_MS: u32 = 30;
+    /// Default ASRC target fill for secondary mirrors (dynamically phase-locked to primary padding).
+    const MIRROR_ASRC_TARGET_MS: u32 = 16;
     /// Lock-free SPSC ring buffer capacity for each secondary mirror (~341 ms at 48 kHz).
     const MIRROR_RING_FRAMES: usize = 16_384;
     /// Marker written into `GUID::data3` for internal mirror outputs so the mixer hides duplicates.
     const MIRROR_SESSION_MARKER: u16 = 0x4A4D;
     /// Display-name sentinel stamped on internal mirror outputs so the mixer never lists them as `rustyfiles`.
     const MIRROR_DISPLAY_TAG: &str = "__jdk_mirror__";
-    const ROUTE_POLL_EVERY: Duration = Duration::from_millis(60);
+    const ROUTE_POLL_EVERY: Duration = Duration::from_millis(25);
 
     static SESSION_SEQ: AtomicU32 = AtomicU32::new(1);
 
@@ -307,6 +307,8 @@ mod wasapi {
         stop: AtomicBool,
         paused: AtomicBool,
         clear_req: AtomicBool,
+        /// Live primary output hardware queue depth in microseconds, used by mirrors to phase-lock to ~0 ms desync.
+        primary_queued_us: AtomicU32,
     }
 
     /// Parses one extra route line (`device_id` or `device_id|volume|muted`).
@@ -350,6 +352,7 @@ mod wasapi {
                 stop: AtomicBool::new(false),
                 paused: AtomicBool::new(paused),
                 clear_req: AtomicBool::new(false),
+                primary_queued_us: AtomicU32::new(PRIMARY_SYNC_QUEUE_MS * 1_000),
             });
             let stored_ids: Vec<String> = specs.iter().map(|(id, _, _)| id.to_owned()).collect();
             let mut producers = Vec::with_capacity(specs.len());
@@ -388,7 +391,8 @@ mod wasapi {
             }
         }
 
-        fn push_frames(&mut self, src: &[f32], src_ch: usize, volume: f32) {
+        fn push_frames(&mut self, src: &[f32], src_ch: usize, volume: f32, primary_queued_us: u32) {
+            self.ctrl.primary_queued_us.store(primary_queued_us, Ordering::Release);
             for p in &mut self.producers {
                 let _ = p.push_interleaved(src, src_ch, volume);
             }
@@ -431,11 +435,63 @@ mod wasapi {
         render: IAudioRenderClient,
         event: HANDLE,
         buffer_frames: u32,
+        max_queued_frames: u32,
         rate: u32,
         channels: u16,
     }
 
     impl MirrorRenderStream {
+        /// Tries `IAudioClient3` minimum engine period (~2.67–5.33 ms) with `EVENTCALLBACK` so the
+        /// mirror's hardware queue stays tiny and the ASRC can phase-lock precisely to the primary sink.
+        // SAFETY: Caller ensures COM MTA is active on this thread and `dev` is a valid `IMMDevice`.
+        unsafe fn try_connect_min_period(dev: &IMMDevice, guid: &GUID, event: HANDLE) -> Option<Self> {
+            // SAFETY: Owned COM interfaces activated on this MTA thread; `mix` freed with `CoTaskMemFree`.
+            unsafe {
+                let c3 = dev.Activate::<IAudioClient3>(CLSCTX_ALL, None).ok()?;
+                let mix = c3.GetMixFormat().ok()?;
+                let wf = *mix;
+                let rate = wf.nSamplesPerSec.clamp(8_000, 192_000);
+                let channels = wf.nChannels.clamp(1, 8);
+                let float_mix = wf.wBitsPerSample == 32
+                    && (wf.wFormatTag == WAVE_FORMAT_IEEE_FLOAT
+                        || (wf.wFormatTag == 0xFFFE && (*(mix as *const WAVEFORMATEXTENSIBLE)).SubFormat.data1 == 3));
+                if !float_mix {
+                    CoTaskMemFree(Some(mix as *const _));
+                    return None;
+                }
+                let (mut def_p, mut fund_p, mut min_p, mut max_p) = (0u32, 0u32, 0u32, 0u32);
+                if c3.GetSharedModeEnginePeriod(mix, &mut def_p, &mut fund_p, &mut min_p, &mut max_p).is_err() {
+                    CoTaskMemFree(Some(mix as *const _));
+                    return None;
+                }
+                let period = min_p.max(1);
+                let ev_flag = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+                let init_ok = c3.InitializeSharedAudioStream(ev_flag, period, mix, Some(guid)).is_ok()
+                    || (def_p != period && c3.InitializeSharedAudioStream(ev_flag, def_p.max(1), mix, Some(guid)).is_ok());
+                CoTaskMemFree(Some(mix as *const _));
+                if !init_ok {
+                    return None;
+                }
+                let client: IAudioClient = c3.cast().ok()?;
+                if let Ok(ctrl) = client.GetService::<IAudioSessionControl>() {
+                    let tag = player_wide(MIRROR_DISPLAY_TAG);
+                    let _ = ctrl.SetDisplayName(PCWSTR(tag.as_ptr()), std::ptr::null());
+                    let _ = ctrl.SetGroupingParam(guid, std::ptr::null());
+                }
+                client.SetEventHandle(event).ok()?;
+                let buffer_frames = client.GetBufferSize().ok()?;
+                let render: IAudioRenderClient = client.GetService().ok()?;
+                let max_queued_frames = buffer_frames.min(period.saturating_mul(2).max(1));
+                if max_queued_frames > 0
+                    && let Ok(_ptr) = render.GetBuffer(max_queued_frames)
+                {
+                    let _ = render.ReleaseBuffer(max_queued_frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+                }
+                client.Start().ok()?;
+                Some(Self { client, render, event, buffer_frames, max_queued_frames, rate, channels })
+            }
+        }
+
         fn connect(device_id: &str, guid: &GUID) -> Option<Self> {
             // SAFETY: COM MTA is active on the mirror render thread; all handles freed on error or Drop.
             unsafe {
@@ -443,6 +499,9 @@ mod wasapi {
                 let w = player_wide(device_id);
                 let dev = en.GetDevice(PCWSTR(w.as_ptr())).ok()?;
                 let event = CreateEventW(None, false, false, PCWSTR::null()).ok()?;
+                if let Some(low_lat) = Self::try_connect_min_period(&dev, guid, event) {
+                    return Some(low_lat);
+                }
                 let mut client: IAudioClient = match dev.Activate(CLSCTX_ALL, None) {
                     Ok(c) => c,
                     Err(_) => {
@@ -472,15 +531,15 @@ mod wasapi {
                 let ev_flag = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
                 let conv = ev_flag | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
                 let mut init = if float_mix {
-                    client.Initialize(AUDCLNT_SHAREMODE_SHARED, ev_flag, MIRROR_BUFFER_HNS, 0, mix, Some(guid))
+                    client.Initialize(AUDCLNT_SHAREMODE_SHARED, ev_flag, 0, 0, mix, Some(guid))
                 } else {
-                    client.Initialize(AUDCLNT_SHAREMODE_SHARED, conv, MIRROR_BUFFER_HNS, 0, &plain(channels), Some(guid))
+                    client.Initialize(AUDCLNT_SHAREMODE_SHARED, conv, 0, 0, &plain(channels), Some(guid))
                 };
                 if init.is_err() {
                     if let Ok(c2) = dev.Activate(CLSCTX_ALL, None) {
                         client = c2;
                         channels = 2;
-                        init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, conv, MIRROR_BUFFER_HNS, 0, &plain(2), Some(guid));
+                        init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, conv, 0, 0, &plain(2), Some(guid));
                     }
                 }
                 CoTaskMemFree(Some(mix as *const _));
@@ -503,16 +562,17 @@ mod wasapi {
                     let _ = CloseHandle(event);
                     return None;
                 };
-                if buffer_frames > 0
-                    && let Ok(_ptr) = render.GetBuffer(buffer_frames)
+                let max_queued_frames = buffer_frames.min(((u64::from(rate) * 12) / 1000).max(128) as u32);
+                if max_queued_frames > 0
+                    && let Ok(_ptr) = render.GetBuffer(max_queued_frames)
                 {
-                    let _ = render.ReleaseBuffer(buffer_frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+                    let _ = render.ReleaseBuffer(max_queued_frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
                 }
                 if client.Start().is_err() {
                     let _ = CloseHandle(event);
                     return None;
                 }
-                Some(Self { client, render, event, buffer_frames, rate, channels })
+                Some(Self { client, render, event, buffer_frames, max_queued_frames, rate, channels })
             }
         }
     }
@@ -536,13 +596,14 @@ mod wasapi {
         last_gain: f32,
     }
 
-    fn pump_mirror_output(o: &mut ActiveMirror, paused: bool) {
+    fn pump_mirror_output(o: &mut ActiveMirror, paused: bool, primary_queued_us: u32) {
         // SAFETY: Owned WASAPI interfaces accessed strictly on this COM MTA thread.
         unsafe {
             let Ok(padding) = o.stream.client.GetCurrentPadding() else {
                 return;
             };
-            let room = o.stream.buffer_frames.saturating_sub(padding) as usize;
+            let target_cap = o.stream.max_queued_frames.min(o.stream.buffer_frames);
+            let room = target_cap.saturating_sub(padding) as usize;
             if room == 0 {
                 return;
             }
@@ -552,6 +613,12 @@ mod wasapi {
                 }
                 return;
             }
+            // Dynamically phase-lock this mirror's ring buffer to `primary_queued - mirror_queued`
+            // so both peripherals emit identical samples at the same millisecond (~0–2 ms desync).
+            let mirror_queued_us = ((u64::from(target_cap) * 1_000_000) / u64::from(o.stream.rate.max(8_000))) as u32;
+            let desired_ring_ms = (f64::from(primary_queued_us.saturating_sub(mirror_queued_us)) / 1000.0).clamp(6.0, 50.0);
+            o.asrc.set_target_ms(desired_ring_ms);
+
             let ch = o.stream.channels as usize;
             let Some(total_samples) = room.checked_mul(ch).filter(|&s| s <= isize::MAX as usize / std::mem::size_of::<f32>()) else {
                 return;
@@ -619,7 +686,7 @@ mod wasapi {
 
         while !ctrl.stop.load(Ordering::Acquire) {
             // SAFETY: All handles remain valid for the entire loop lifetime.
-            let waited = unsafe { WaitForMultipleObjects(&handles, false, 30) };
+            let waited = unsafe { WaitForMultipleObjects(&handles, false, 10) };
             if ctrl.stop.load(Ordering::Acquire) || waited.0 == WAIT_OBJECT_0.0 {
                 break;
             }
@@ -639,8 +706,9 @@ mod wasapi {
             }
             was_paused = paused;
 
+            let primary_queued_us = ctrl.primary_queued_us.load(Ordering::Acquire);
             for o in &mut outs {
-                pump_mirror_output(o, paused);
+                pump_mirror_output(o, paused, primary_queued_us);
             }
         }
     }
@@ -795,7 +863,15 @@ mod wasapi {
             let ch = self.channels as usize;
             // SAFETY: Owned `IAudioClient` queried on audio thread.
             let padding = unsafe { self.client.GetCurrentPadding() }.unwrap_or(self.buffer_frames);
-            let room = self.buffer_frames.saturating_sub(padding) as usize;
+            // When simultaneous mirrors are active, cap primary queue depth to ~30 ms (out of 80 ms)
+            // so both peripherals stay tightly phase-locked and responsive without risking underruns.
+            let effective_cap = if self.mirror_hub.is_some() {
+                let sync_frames = ((u64::from(self.rate) * u64::from(PRIMARY_SYNC_QUEUE_MS)) / 1000).max(512) as u32;
+                self.buffer_frames.min(sync_frames)
+            } else {
+                self.buffer_frames
+            };
+            let room = effective_cap.saturating_sub(padding) as usize;
             let n = (interleaved.len() / ch).min(room);
             if n == 0 {
                 return 0;
@@ -822,7 +898,9 @@ mod wasapi {
                 }
             }
             if let Some(hub) = self.mirror_hub.as_mut() {
-                hub.push_frames(&interleaved[..samples], ch, self.volume);
+                let queued_after = padding.saturating_add(n as u32);
+                let queued_us = ((u64::from(queued_after) * 1_000_000) / u64::from(self.rate.max(8_000))) as u32;
+                hub.push_frames(&interleaved[..samples], ch, self.volume, queued_us);
             }
             n
         }
