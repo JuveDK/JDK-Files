@@ -1355,6 +1355,17 @@ pub fn main() {
             // a browsable archive (DirectLook's "rustyfiles'ta aç") opens like a folder, here
             let archive = !shell_namespace && archive_view::is_browsable(std::path::Path::new(&arg));
             if is_dir == Some(false) && !archive {
+                // An existing regular local file (e.g. `.bat`, `.cmd`, `.exe`) passed on the command line:
+                // launch it directly with its Windows handler rather than bouncing it through `explorer.exe`
+                // or opening it as a broken "Nombre de carpeta no válido" folder tab.
+                let p = PathBuf::from(&arg);
+                if !shell_namespace && !p.to_string_lossy().starts_with(r"\\") && p.is_file() {
+                    if let Err(e) = rf_win::shell::open(&p) {
+                        log::warn!("main: direct launch of file {:?} failed: {e:#}", p);
+                    } else {
+                        return;
+                    }
+                }
                 // Explorer opens folders through the verb we took over: what we just handed it may
                 // come straight back. Never ping-pong; a path is then shown here (with its error).
                 rf_win::handover::trace("main: not a folder for us (or a namespace we do not list): to Explorer unless it just came from there");

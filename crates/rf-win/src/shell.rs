@@ -106,11 +106,18 @@ fn exec_here(path: &Path, verb: Option<&str>, args: Option<&str>, allow_external
     // An address (https://…, ms-windows-store://…) goes to its protocol handler, not to a shell item: it has no ID list to ask
     // for, and its "folder" (`Path::parent`) is no folder to run in (issue 2203: the links in Settings did nothing).
     let launch = rf_core::addrcmd::launch(path);
-    let dir = launch.dir.map(wide);
+    let is_lnk = !launch.address && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+    let is_batch = !launch.address && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"));
+    // For `.lnk` shortcuts leave `lpDirectory` NULL so Windows respects the shortcut's own WorkingDirectory
+    // instead of overriding it with the `.lnk` file's parent folder.
+    let dir = if is_lnk { None } else { launch.dir.map(wide) };
     let (mon_mask, monitor) = launch_monitor();
+    // For `.bat`/`.cmd` scripts skip `SEE_MASK_INVOKEIDLIST` so Windows runs the batch handler directly
+    // in the script's own directory without shell-folder verb indirection.
+    let use_idlist = !launch.address && !is_batch;
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: mon_mask | if launch.address { SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI } else { SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI },
+        fMask: mon_mask | if use_idlist { SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI } else { SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI },
         lpVerb: verb_w.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: args_w.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),

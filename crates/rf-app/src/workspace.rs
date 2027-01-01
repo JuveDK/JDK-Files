@@ -942,6 +942,11 @@ pub struct Workspace {
     /// The menu of an address bar arrow that is open, and the folder it lists (`None`: the drives). While it is open, resting on
     /// another arrow opens that one's menu, as in Explorer (Discord, 2026-12-13).
     crumb_open: Option<(Option<PathBuf>, Entity<crate::fluent_menu::MenuView>)>,
+    /// Currently open closed-tabs history dropdown (used for clean toggle-on-reclick).
+    closed_tabs_menu: Option<Entity<crate::fluent_menu::MenuView>>,
+    /// Armed on left mouse-down when clicking the closed-tabs history button while its dropdown is already showing,
+    /// so `on_click` leaves it closed instead of immediately re-opening it after focus-loss dismissal.
+    closed_tabs_toggle_skip: bool,
     /// Counts the dialog's size changes: only the last one is kept (`set_picker`).
     picker_size_gen: u64,
     /// Window width from the last frame (breadcrumb collapsing).
@@ -1915,6 +1920,15 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
     } else {
         parse_launch(&msg)
     };
+    // A regular local file (e.g. `.bat`, `.cmd`, `.exe`) handed over without `/select,` must be launched
+    // with its handler instead of opened as a broken "Nombre de carpeta no válido" folder tab.
+    if select.is_none()
+        && let Location::Path(ref p) = loc
+        && crate::folder_view::is_launchable_local_file(p)
+    {
+        crate::folder_view::open_in_background(p.clone(), cx);
+        return true;
+    }
     // the folder is read while its window or tab is made: the view takes the reading over (launch_prefetch)
     if let Location::Path(p) = &loc {
         crate::launch_prefetch::start(p);
@@ -2313,6 +2327,25 @@ impl Workspace {
                 use futures::StreamExt;
                 while let Some(msg) = rx.next().await {
                     let (loc, select) = parse_launch(&msg);
+                    if select.is_none()
+                        && let Location::Path(p) = loc
+                    {
+                        if crate::folder_view::is_launchable_local_file(&p) {
+                            let _ = cx.update(|_, cx| crate::folder_view::open_in_background(p, cx));
+                            continue;
+                        }
+                        let loc = Location::Path(p);
+                        let ok = this
+                            .update_in(cx, |ws, window, cx| {
+                                ws.open_tab_selecting(loc, select, window, cx);
+                                window.activate_window();
+                            })
+                            .is_ok();
+                        if !ok {
+                            break;
+                        }
+                        continue;
+                    }
                     let ok = this
                         .update_in(cx, |ws, window, cx| {
                             ws.open_tab_selecting(loc, select, window, cx);
@@ -2698,6 +2731,8 @@ impl Workspace {
             open_libraries: Default::default(),
             picker: None,
             crumb_open: None,
+            closed_tabs_menu: None,
+            closed_tabs_toggle_skip: false,
             picker_size_gen: 0,
             viewport_w: 1300.,
             crumb_room: Default::default(),
@@ -2734,6 +2769,9 @@ impl Workspace {
             }
             None if prefs.startup == crate::settings::StartupPref::Continue && !prefs.session_tabs.is_empty() => {
                 this.append_session_tabs(&prefs.session_tabs, &prefs.session_panes, window, cx);
+                if this.tabs.is_empty() {
+                    this.open_tab(Location::Home, window, cx);
+                }
                 this.apply_marks(0, &prefs.session_tab_marks);
                 let a = prefs.session_active.min(this.tabs.len() - 1);
                 this.activate(a, window, cx);
@@ -2972,7 +3010,21 @@ impl Workspace {
         // The saved layout wins: a default split would already occupy the pane we need to restore.
         let previous = std::mem::replace(&mut self.single_pane_once, true);
         for tab in tabs {
-            self.open_tab(session_place(tab), window, cx);
+            let loc = session_place(tab);
+            // Never restore a stale regular file path (e.g. a `.bat`) as a broken folder tab;
+            // fall back to its parent folder if not already open in this window.
+            let loc = match loc {
+                Location::Path(p) if crate::folder_view::is_launchable_local_file(&p) => {
+                    let Some(parent) = p.parent().filter(|d| d.is_dir()).map(Path::to_path_buf) else { continue };
+                    let parent_loc = Location::Path(parent);
+                    if self.tab_showing(&parent_loc, cx).is_some() {
+                        continue;
+                    }
+                    parent_loc
+                }
+                other => other,
+            };
+            self.open_tab(loc, window, cx);
         }
         self.single_pane_once = previous;
         for (ix, loc, active) in panes_to_restore(panes, self.tabs.len() - start) {
@@ -3388,6 +3440,14 @@ impl Workspace {
     }
 
     pub fn open_tab(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        // Never open a regular non-archive local file (e.g. `.bat`) as a folder tab: launch it instead.
+        if self.picker.is_none()
+            && let Location::Path(ref p) = loc
+            && crate::folder_view::is_launchable_local_file(p)
+        {
+            crate::folder_view::open_in_background(p.clone(), cx);
+            return;
+        }
         // Settings, the Recycle Bin and HyperDownload's page are one tab per window: a second request goes to the tab that is there
         // (issues 281, 300, 1412). Home is not in this rule: a new tab IS a Home tab.
         let reuse = should_reuse_tab(&loc, cx.global::<crate::settings::Settings>().reuse_existing_tab);
@@ -3844,8 +3904,40 @@ impl Workspace {
         }));
     }
 
+    fn arm_closed_tabs_toggle(&mut self, cx: &App) {
+        self.closed_tabs_toggle_skip = self
+            .closed_tabs_menu
+            .as_ref()
+            .is_some_and(|v| crate::fluent_menu::is_showing(v, cx));
+    }
+
+    fn closed_tabs_anchor(spot: Bounds<Pixels>, ev: &ClickEvent, center_under: bool) -> Point<Pixels> {
+        if spot.size.width > px(0.) && spot.size.height > px(0.) {
+            let x = if center_under {
+                (f32::from(spot.origin.x) + f32::from(spot.size.width) * 0.5 - 165.).max(8.)
+            } else {
+                f32::from(spot.origin.x).max(8.)
+            };
+            point(px(x), spot.origin.y + spot.size.height + px(2.))
+        } else {
+            let x = if center_under {
+                (f32::from(ev.position().x) - 165.).max(8.)
+            } else {
+                f32::from(ev.position().x).max(8.)
+            };
+            point(px(x), theme::titlebar_h())
+        }
+    }
+
     /// Shows the grouped closed-tabs history dropdown as a clean scrollable list menu.
     fn show_closed_tabs_menu(&mut self, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.closed_tabs_toggle_skip) {
+            self.closed_tabs_menu = None;
+            if crate::fluent_menu::is_open(cx) {
+                crate::fluent_menu::close(window, cx);
+            }
+            return;
+        }
         use crate::fluent_menu::{Item, Menu, MenuIcon};
         let me = cx.entity().downgrade();
         let has_closed = !crate::closed_tabs::is_empty();
@@ -3858,7 +3950,8 @@ impl Workspace {
             Item::Separator,
         ];
         items.extend(self.closed_history_items(cx));
-        crate::fluent_menu::show_list_wide(Menu { quick: Vec::new(), items }, pos, 330., window, cx);
+        let view = crate::fluent_menu::show_list_wide(Menu { quick: Vec::new(), items }, pos, 330., window, cx);
+        self.closed_tabs_menu = Some(view);
     }
 
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -4866,6 +4959,13 @@ impl Workspace {
     }
 
     fn navigate(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.is_none()
+            && let Location::Path(ref p) = loc
+            && crate::folder_view::is_launchable_local_file(p)
+        {
+            crate::folder_view::open_in_background(p.clone(), cx);
+            return;
+        }
         if matches!(loc, Location::Settings) {
             // If this tab already shows Settings, keep it focused; if another tab already shows Settings,
             // switch to it; otherwise open Settings in a new tab so the current folder tab is never lost.
@@ -5916,6 +6016,8 @@ impl Workspace {
             .id("new-tab")
             .role(Role::Button)
             .aria_label(t!("Yeni sekme"))
+            .occlude()
+            .cursor_pointer()
             .flex_shrink_0()
             .ml(px(control_margin))
             .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Yeni sekme  (Ctrl+T) · sağ tık: tüm sekmeler")).build(w, cx))
@@ -6048,6 +6150,8 @@ impl Workspace {
                                 .id("tab-actions")
                                 .role(Role::Button)
                                 .aria_label(t!("Sekme eylemleri"))
+                                .occlude()
+                                .cursor_pointer()
                                 .ml(px(-2.))
                                 .mb(px(2.))
                                 .size(px(28.))
@@ -6079,11 +6183,15 @@ impl Workspace {
                             }
                             None => "Historial de pestañas cerradas (vacío)".into(),
                         };
+                        let spot = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+                        let reported = spot.clone();
                         div()
                             .id("closed-tabs-history-btn")
                             .role(Role::Button)
                             .aria_label("Historial de pestañas cerradas")
                             .relative()
+                            .occlude()
+                            .cursor_pointer()
                             .flex_shrink_0()
                             .ml(px(4.))
                             .mb(px(3.))
@@ -6109,7 +6217,14 @@ impl Workspace {
                                         .bg(p.accent),
                                 )
                             })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(canvas(move |b, _, _| reported.set(b), |_, _, _, _| ()).absolute().top_0().left_0().size_full())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.arm_closed_tabs_toggle(cx);
+                                }),
+                            )
                             .on_mouse_down(
                                 MouseButton::Middle,
                                 cx.listener(|this, _, window, cx| {
@@ -6117,8 +6232,8 @@ impl Workspace {
                                     this.reopen_last_closed(window, cx);
                                 }),
                             )
-                            .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
-                                let pos = point(px((f32::from(ev.position().x) - 120.).max(8.)), theme::titlebar_h());
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                let pos = Self::closed_tabs_anchor(spot.get(), ev, true);
                                 this.show_closed_tabs_menu(pos, window, cx);
                             }))
                     })
@@ -6128,6 +6243,8 @@ impl Workspace {
                             .id("always-on-top-btn")
                             .role(Role::Button)
                             .aria_label("Siempre visible")
+                            .occlude()
+                            .cursor_pointer()
                             .flex_shrink_0()
                             .ml(px(4.))
                             .mb(px(3.))
@@ -6189,6 +6306,8 @@ impl Workspace {
                 .id(id)
                 .role(Role::Button)
                 .aria_label(label)
+                .occlude()
+                .cursor_pointer()
                 .flex_shrink_0()
                 .size(px(22.))
                 .flex()
@@ -6204,7 +6323,35 @@ impl Workspace {
         let search = icon_button("vtab-search", L::Search, t!("Sekmelerde ara"))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_palette(crate::command_palette::PaletteMode::Tabs, window, cx)));
         let closed_hist = room_for_full.then(|| {
-            icon_button("vtab-closed-history", L::RotateCcw, "Historial de pestañas cerradas")
+            let spot = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+            let reported = spot.clone();
+            div()
+                .id("vtab-closed-history")
+                .role(Role::Button)
+                .aria_label("Historial de pestañas cerradas")
+                .relative()
+                .occlude()
+                .cursor_pointer()
+                .flex_shrink_0()
+                .size(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(theme::RADIUS_SM)
+                .text_color(p.text_secondary)
+                .hover(|s| s.bg(p.hover))
+                .when(!popups_open, |d| {
+                    d.tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Historial de pestañas cerradas").build(w, cx))
+                })
+                .child(Icon::new(L::RotateCcw).size(px(14.)))
+                .child(canvas(move |b, _, _| reported.set(b), |_, _, _, _| ()).absolute().top_0().left_0().size_full())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.arm_closed_tabs_toggle(cx);
+                    }),
+                )
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener(|this, _, window, cx| {
@@ -6212,8 +6359,8 @@ impl Workspace {
                         this.reopen_last_closed(window, cx);
                     }),
                 )
-                .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
-                    let pos = point(px(f32::from(ev.position().x).max(8.)), theme::titlebar_h());
+                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                    let pos = Self::closed_tabs_anchor(spot.get(), ev, false);
                     this.show_closed_tabs_menu(pos, window, cx);
                 }))
         });

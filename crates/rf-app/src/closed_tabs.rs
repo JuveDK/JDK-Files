@@ -4,7 +4,7 @@
 //! Shared across all open JDK-Files windows so closing a tab, a batch of tabs,
 //! or an entire secondary window can be restored immediately from any window.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +20,7 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
 struct Store {
     history: ClosedTabsHistory,
     loaded: bool,
+    loaded_mtime: Option<SystemTime>,
     save_pending: bool,
 }
 
@@ -32,6 +33,10 @@ fn storage_path() -> Option<PathBuf> {
     crate::settings::local_data_dir().map(|d| d.join(FILE))
 }
 
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -39,12 +44,20 @@ pub fn now_ms() -> i64 {
 }
 
 fn ensure_closed_tabs_loaded(st: &mut Store) {
-    if st.loaded {
+    let Some(path) = storage_path() else {
+        st.loaded = true;
         return;
+    };
+    let disk_mtime = file_mtime(&path);
+    if st.loaded {
+        // Reload if another JDK-Files process updated `closed_tabs.json` on disk.
+        if st.save_pending || disk_mtime.is_none() || disk_mtime == st.loaded_mtime {
+            return;
+        }
     }
     st.loaded = true;
-    if let Some(path) = storage_path()
-        && let Ok(bytes) = std::fs::read(&path)
+    st.loaded_mtime = disk_mtime;
+    if let Ok(bytes) = std::fs::read(&path)
         && let Ok(mut parsed) = serde_json::from_slice::<ClosedTabsHistory>(&bytes)
     {
         parsed.normalize_after_load();
@@ -78,7 +91,12 @@ fn flush_to_disk() {
     if let Ok(bytes) = serde_json::to_vec(&snapshot) {
         let tmp = path.with_extension("json.tmp");
         if std::fs::write(&tmp, &bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::rename(&tmp, &path);
+            }
+            let mtime = file_mtime(&path);
+            STORE.lock().loaded_mtime = mtime;
         }
     }
 }

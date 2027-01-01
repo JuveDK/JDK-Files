@@ -2573,6 +2573,19 @@ impl FolderView {
     }
 
     pub fn navigate(&mut self, to: Location, cx: &mut Context<Self>) {
+        // Never navigate into a regular non-archive local file (e.g. `.bat`, `.cmd`, `.exe`) as if it were a folder:
+        // launch it with its default handler instead of showing "Nombre de carpeta no válido".
+        if !self.picking
+            && let Location::Path(ref p) = to
+            && is_launchable_local_file(p)
+        {
+            let target = p.clone();
+            let view = cx.entity();
+            open_file_or_link(target, cx, move |dir, cx| {
+                let _ = view.update(cx, |v, cx| v.navigate(Location::Path(dir), cx));
+            });
+            return;
+        }
         // Settings → "This PC opens Home": the drives are on Home too (and This PC is never put in the history)
         let to = if this_pc_to_home(cx.global::<crate::settings::Settings>().this_pc_opens_home, &to) { Location::Home } else { to };
         // the subfolders of a compared tab: the other pane opens the same folder (`compare::compare_follow`), once this one is done
@@ -7340,9 +7353,17 @@ impl FolderView {
         if second {
             self.finish_col_pick(cx);
         } else if hand_cursor(cx.global::<crate::settings::Settings>().single_click, is_dir) {
-            // Settings → "Open items with a single click": a folder opens, as it does in the list
+            // Settings → "Open items with a single click": folders navigate here; regular files launch with their handler.
             self.col_pick = None;
-            self.navigate(Location::Path(dir.join(name)), cx);
+            let target = dir.join(name);
+            if is_dir {
+                self.navigate(Location::Path(target), cx);
+            } else {
+                let view = cx.entity();
+                open_file_or_link(target, cx, move |dir, cx| {
+                    let _ = view.update(cx, |v, cx| v.navigate(Location::Path(dir), cx));
+                });
+            }
         } else {
             self.pick_in_column(dir, name, is_dir, cx);
         }
@@ -10752,6 +10773,13 @@ impl FolderView {
             cx.notify();
             return;
         }
+        if !self.picking && is_launchable_local_file(&path) {
+            let view = cx.entity();
+            open_file_or_link(path, cx, move |dir, cx| {
+                let _ = view.update(cx, |v, cx| v.navigate(Location::Path(dir), cx));
+            });
+            return;
+        }
         self.navigate(Location::Path(path), cx);
     }
 
@@ -12839,6 +12867,20 @@ pub(crate) fn open_file_or_link(path: PathBuf, cx: &mut App, folder: impl FnOnce
         });
     })
     .detach();
+}
+
+/// True when `path` is an existing regular local file that should be launched/opened rather than
+/// browsed as a folder (excludes remote/UNC/WSL paths so the UI thread never stalls on offline shares,
+/// and excludes browsable archives and `.library-ms` files).
+pub(crate) fn is_launchable_local_file(path: &std::path::Path) -> bool {
+    if rf_win::ftp::is_remote(path)
+        || path.to_string_lossy().starts_with(r"\\")
+        || crate::archive_view::may_be_archive_name(path)
+        || is_library_file(path)
+    {
+        return false;
+    }
+    std::fs::metadata(path).is_ok_and(|m| m.is_file())
 }
 
 pub(crate) fn open_in_background(path: PathBuf, cx: &mut App) {
