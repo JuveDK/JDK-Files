@@ -274,6 +274,7 @@ mod wasapi {
         buffer_frames: u32,
         rate: u32,
         channels: u16,
+        actual_device_id: Option<String>,
     }
 
     struct PlayerMirrorGain {
@@ -311,8 +312,43 @@ mod wasapi {
         primary_queued_us: AtomicU32,
     }
 
+    /// Parses line 1 of a `.route` file: either `device_id` or `device_id|volume|muted`
+    /// when a secondary mirrored peripheral is promoted to primary with its own level/mute.
+    pub(super) fn parse_primary_route(line: &str) -> (String, Option<(f32, bool)>) {
+        let mut parts = line.split('|');
+        let dev = parts.next().unwrap_or("").trim().to_owned();
+        let level = match (parts.next(), parts.next()) {
+            (Some(v_str), Some(m_str)) => v_str
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .map(|v| (v.clamp(0.0, 1.0), matches!(m_str.trim(), "1" | "true"))),
+            _ => None,
+        };
+        (dev, level)
+    }
+
+    type RouteSpec = (String, Option<(f32, bool)>, Vec<(String, f32, bool)>);
+
+    /// Reads and consumes the session's `.route` file: primary device (+ optional promoted level) and mirror extras.
+    fn take_route_spec(guid: &GUID) -> Option<RouteSpec> {
+        let path = route_file(guid);
+        let raw = std::fs::read_to_string(&path).ok()?;
+        let _ = std::fs::remove_file(&path);
+        let mut lines = raw.lines().map(str::trim).filter(|s| !s.is_empty());
+        let (primary, level) = parse_primary_route(lines.next()?);
+        if primary.is_empty() {
+            return None;
+        }
+        let extras = lines
+            .map(parse_route_extra)
+            .filter(|(id, _, _)| !id.is_empty() && !id.eq_ignore_ascii_case(&primary))
+            .collect();
+        Some((primary, level, extras))
+    }
+
     /// Parses one extra route line (`device_id` or `device_id|volume|muted`).
-    fn parse_route_extra(line: &str) -> (String, f32, bool) {
+    pub(super) fn parse_route_extra(line: &str) -> (String, f32, bool) {
         let mut parts = line.split('|');
         let dev = parts.next().unwrap_or("").trim().to_owned();
         let vol = parts
@@ -751,11 +787,16 @@ mod wasapi {
                 }
                 None => en.GetDefaultAudioEndpoint(eRender, eConsole).context("default audio endpoint")?,
             };
+            let actual_device_id = dev.GetId().ok().and_then(|pw| {
+                let s = pw.to_string().ok();
+                CoTaskMemFree(Some(pw.0 as *const _));
+                s.filter(|id| !id.trim().is_empty())
+            });
             let mut client: IAudioClient = dev.Activate(CLSCTX_ALL, None).context("IAudioClient")?;
             let mix = client.GetMixFormat()?;
             let wf = *mix;
-            let rate = wf.nSamplesPerSec;
-            let mut channels = wf.nChannels;
+            let rate = wf.nSamplesPerSec.clamp(8_000, 192_000);
+            let mut channels = wf.nChannels.clamp(1, 8);
             let float_mix = wf.wBitsPerSample == 32
                 && (wf.wFormatTag == WAVE_FORMAT_IEEE_FLOAT || (wf.wFormatTag == 0xFFFE && (*(mix as *const WAVEFORMATEXTENSIBLE)).SubFormat.data1 == 3));
             let plain = |ch: u16| WAVEFORMATEX {
@@ -798,7 +839,7 @@ mod wasapi {
             let render: IAudioRenderClient = client.GetService()?;
             let clock: IAudioClock = client.GetService()?;
             let clock_freq = clock.GetFrequency()?;
-            Ok(OpenClient { client, render, clock, clock_freq, buffer_frames, rate, channels })
+            Ok(OpenClient { client, render, clock, clock_freq, buffer_frames, rate, channels, actual_device_id })
         }
     }
 
@@ -830,7 +871,7 @@ mod wasapi {
             played_offset: 0,
             session_guid,
             display_name: display_name.map(str::to_owned),
-            primary_device_id: device_id.map(str::to_owned),
+            primary_device_id: open.actual_device_id.or_else(|| device_id.map(str::to_owned)),
             mirror_hub: None,
             last_route_check: Instant::now(),
         }))
@@ -958,21 +999,16 @@ mod wasapi {
             }
             self.last_route_check = Instant::now();
 
-            let path = route_file(&guid);
-            let Ok(raw) = std::fs::read_to_string(&path) else { return false };
-            let _ = std::fs::remove_file(&path);
-            let lines: Vec<&str> = raw.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
-            let Some(&primary_target) = lines.first() else { return false };
-            let extra_specs: Vec<(String, f32, bool)> = lines[1..]
-                .iter()
-                .map(|l| parse_route_extra(l))
-                .filter(|(id, _, _)| !id.is_empty() && id.as_str() != primary_target)
-                .collect();
+            let Some((primary_target, primary_level_override, extra_specs)) = take_route_spec(&guid) else { return false };
 
             let mut primary_changed = false;
             let mut rate_changed = false;
-            if self.primary_device_id.as_deref() != Some(primary_target) {
-                let saved_session_vol = {
+            let same_primary = self
+                .primary_device_id
+                .as_deref()
+                .is_some_and(|cur| cur.eq_ignore_ascii_case(&primary_target));
+            if !same_primary {
+                let saved_session_vol = primary_level_override.or_else(|| {
                     // SAFETY: COM MTA is active; reads primary session level before switching device.
                     unsafe {
                         self.client.GetService::<ISimpleAudioVolume>().ok().and_then(|v| {
@@ -981,11 +1017,11 @@ mod wasapi {
                             Some((vol, muted))
                         })
                     }
-                };
+                });
                 let before = self.played_frames();
-                if let Ok(next) = open_client(Some(primary_target), Some(&guid), self.display_name.as_deref()) {
+                if let Ok(next) = open_client(Some(&primary_target), Some(&guid), self.display_name.as_deref()) {
                     if let Some((vol, muted)) = saved_session_vol {
-                        // SAFETY: COM MTA is active; applies preserved mixer level/mute onto the new session.
+                        // SAFETY: COM MTA is active; applies preserved or promoted mixer level/mute onto the new session.
                         unsafe {
                             if let Ok(v) = next.client.GetService::<ISimpleAudioVolume>() {
                                 let _ = v.SetMasterVolume(vol, std::ptr::null());
@@ -1005,7 +1041,7 @@ mod wasapi {
                     self.buffer_frames = next.buffer_frames;
                     self.rate = next.rate;
                     self.channels = next.channels;
-                    self.primary_device_id = Some(primary_target.to_owned());
+                    self.primary_device_id = next.actual_device_id.or(Some(primary_target));
                     rate_changed = prev_rate != self.rate;
                     self.played_offset = if !rate_changed {
                         before
@@ -1022,6 +1058,14 @@ mod wasapi {
                         self.started = true;
                     }
                     primary_changed = true;
+                }
+            } else if let Some((vol, muted)) = primary_level_override {
+                // SAFETY: COM MTA is active; applies explicit volume/mute without reopening the stream.
+                unsafe {
+                    if let Ok(v) = self.client.GetService::<ISimpleAudioVolume>() {
+                        let _ = v.SetMasterVolume(vol, std::ptr::null());
+                        let _ = v.SetMute(muted, std::ptr::null());
+                    }
                 }
             }
 
@@ -1067,9 +1111,26 @@ mod device_tests {
     /// Manual, needs a sound device: the default output opens (issue 660: a multi-channel headset refused the plain format). Plays
     /// nothing. `cargo test -p rf-player --lib device_tests -- --ignored --nocapture`
     #[test]
-    #[ignore]
+    #[ignore = "requires an active Windows audio output device"]
     fn the_default_output_opens() {
         let sink = super::wasapi_sink().expect("the default output opens");
-        println!("rate {} channels {}", sink.sample_rate(), sink.channels());
+        assert!(sink.sample_rate() >= 8_000, "unexpected sample rate: {}", sink.sample_rate());
+        assert!(sink.channels() >= 1, "unexpected channels: {}", sink.channels());
+    }
+
+    #[test]
+    fn route_lines_parse_primary_override_and_mirror_levels() {
+        assert_eq!(
+            super::wasapi::parse_primary_route("{0.0.0.00000000}.{abc}"),
+            ("{0.0.0.00000000}.{abc}".to_owned(), None)
+        );
+        assert_eq!(
+            super::wasapi::parse_primary_route("{0.0.0.00000000}.{abc}|0.6500|1"),
+            ("{0.0.0.00000000}.{abc}".to_owned(), Some((0.65, true)))
+        );
+        assert_eq!(
+            super::wasapi::parse_route_extra("{0.0.0.00000000}.{def}|1.50|0"),
+            ("{0.0.0.00000000}.{def}".to_owned(), 1.0, false)
+        );
     }
 }

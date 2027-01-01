@@ -201,8 +201,9 @@ type RowClick = Rc<dyn Fn(&mut CcView, &mut Window, &mut Context<CcView>)>;
 enum Ev {
     Media(MediaSnapshot),
     Mic(audio::AudioSnapshot),
-    /// The output devices and the programs that play on them, with their levels and active simultaneous mirrors.
-    Mixer(Vec<MixerDevice>, HashMap<String, Vec<(String, f32, bool)>>),
+    /// The output devices and the programs that play on them, with their levels and active simultaneous mirrors,
+    /// tagged with the monotonic `mixer_gen` captured when the background read started.
+    Mixer(u64, Vec<MixerDevice>, HashMap<String, Vec<(String, f32, bool)>>),
     /// What was read off the interface's thread: who uses the microphone and the camera, Windows' dark mode, the power mode.
     Seen(InUse, bool, Option<PowerMode>),
     Wifi(WifiSnapshot),
@@ -309,12 +310,13 @@ pub struct CcView {
     /// The same two for the microphone: its level while dragged, and what the last click on it asked for.
     mic_drag: Option<f32>,
     mic_mute_ask: Option<(bool, Instant)>,
-    /// The mixer: all active output peripherals and the programs / JDK-Files media playbacks on each,
-    /// keyed by `(device_id, app_key)` while dragging.
+    /// The mixer: all active output peripherals and the programs / JDK-Files media playbacks on each.
     mixer: Vec<MixerDevice>,
     /// Secondary output device states `(device_id, volume, muted)` actively mirrored per `app_key`.
     mixer_mirrors: HashMap<String, Vec<(String, f32, bool)>>,
-    mixer_drag: Option<((String, Option<String>), f32)>,
+    /// Monotonic generation bumped on every local mixer mutation so stale in-flight background reads
+    /// never revert optimistic slider, mute, or routing updates.
+    mixer_gen: u64,
     mixer_route_until: Option<Instant>,
     _mixer_poll: Option<Task<()>>,
     /// The programs' icons in the mixer (the dock's own loading, `icons.rs`), kept while the panel lives.
@@ -412,7 +414,7 @@ impl CcView {
             mic_mute_ask: None,
             mixer: Vec::new(),
             mixer_mirrors: HashMap::new(),
-            mixer_drag: None,
+            mixer_gen: 0,
             mixer_route_until: None,
             _mixer_poll: None,
             icons: RefCell::new(IconCache::default()),
@@ -719,6 +721,7 @@ impl CcView {
         self.drag = None;
         self._volume_chime = None;
         self._mixer_poll = None;
+        self.mixer_route_until = None;
         cx.notify();
     }
 
@@ -731,6 +734,7 @@ impl CcView {
         self.live = None;
         self._volume_chime = None;
         self._mixer_poll = None;
+        self.mixer_route_until = None;
         self._tasks.clear();
         cx.notify();
     }
@@ -778,12 +782,36 @@ impl CcView {
     /// Reads all active output peripherals, every app / JDK-Files media playback, and active
     /// simultaneous multi-output mirrors off the UI thread.
     fn read_mixer(&self, cx: &mut Context<Self>) {
+        let epoch = self.mixer_gen;
         cx.spawn(async move |this, cx| {
             let (mixer, mirrors) = cx
                 .background_executor()
                 .spawn(async { (appvolume::mixer_all_outputs(), rf_win::audio_mirror::active_mirrors()) })
                 .await;
-            let _ = this.update(cx, |me, cx| me.apply(Ev::Mixer(mixer, mirrors), cx));
+            let _ = this.update(cx, |me, cx| me.apply(Ev::Mixer(epoch, mixer, mirrors), cx));
+        })
+        .detach();
+    }
+
+    /// Switches the Windows default output device from the mixer master strip without stealing
+    /// keyboard focus away from the mixer.
+    fn choose_mixer_default(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.shown || self.closing {
+            return;
+        }
+        self.mixer_gen = self.mixer_gen.wrapping_add(1);
+        for dev in &mut self.mixer {
+            dev.default = dev.id == id;
+        }
+        audio::set_default_output(id);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(260)).await;
+            let _ = this.update(cx, |me, cx| {
+                if me.shown && me.is_open(Detail::Mixer) {
+                    me.read_mixer(cx);
+                }
+            });
         })
         .detach();
     }
@@ -889,15 +917,30 @@ impl CcView {
         change_primary: bool,
         cx: &mut Context<Self>,
     ) {
+        self.mixer_gen = self.mixer_gen.wrapping_add(1);
+        // Capture exact promoted volume/mute if `new_primary` was an active secondary mirror,
+        // and remember the outgoing primary's volume/mute in case the user re-enables it later.
+        let promoted_level: Option<(f32, bool)> = if change_primary {
+            self.mixer_mirrors
+                .get(&app_key)
+                .and_then(|list| list.iter().find(|(id, _, _)| *id == new_primary).map(|&(_, v, m)| (v, m)))
+        } else {
+            None
+        };
         if change_primary
             && let Some(src_idx) = self.mixer.iter().position(|d| d.id == from_primary)
             && let Some(app_idx) = self.mixer[src_idx].apps.iter().position(|a| a.key == app_key)
         {
-            let moved = self.mixer[src_idx].apps.remove(app_idx);
+            let mut moved = self.mixer[src_idx].apps.remove(app_idx);
+            rf_win::audio_mirror::save_device_level(&app_key, &from_primary, moved.level.volume, moved.level.muted);
+            if let Some((pv, pm)) = promoted_level {
+                moved.level.volume = pv;
+                moved.level.muted = pm;
+            }
             if let Some(dst) = self.mixer.iter_mut().find(|d| d.id == new_primary) {
                 dst.apps.retain(|a| a.key != moved.key);
                 dst.apps.push(moved);
-                dst.apps.sort_by_key(|a| (!a.system, a.name.to_lowercase(), a.key.clone()));
+                dst.apps.sort_by_cached_key(|a| (!a.system, a.name.to_lowercase(), a.key.clone()));
             }
         }
         if new_extras.is_empty() {
@@ -915,7 +958,6 @@ impl CcView {
                 .collect();
             self.mixer_mirrors.insert(app_key.clone(), next_states);
         }
-        self.mixer_drag = None;
         self.mixer_route_until = Some(Instant::now() + Duration::from_millis(550));
         self.refit(cx);
         cx.notify();
@@ -933,6 +975,7 @@ impl CcView {
                         &new_primary,
                         &new_extras,
                         change_primary,
+                        promoted_level,
                     )
                 })
                 .await;
@@ -968,6 +1011,7 @@ impl CcView {
             cx.notify();
             return;
         }
+        self.mixer_gen = self.mixer_gen.wrapping_add(1);
         let next_muted = !currently_muted;
         match &app_key {
             Some(k) => appvolume::set_mixer_muted(&device_id, k, next_muted),
@@ -1002,6 +1046,7 @@ impl CcView {
         if !self.shown || self.closing {
             return;
         }
+        self.mixer_gen = self.mixer_gen.wrapping_add(1);
         let next_muted = !currently_muted;
         appvolume::set_app_mirror_muted(&app_key, route_guid.as_deref(), &primary_device, &mirror_device, next_muted);
         if let Some(list) = self.mixer_mirrors.get_mut(&app_key)
@@ -1010,6 +1055,12 @@ impl CcView {
             entry.2 = next_muted;
         }
         cx.notify();
+    }
+
+    /// Single source of truth for whether an app row can display peripheral routing chips and
+    /// secondary mirror sliders (prevents `mirror_slider_at` / `render_mixer_unified_app_row` drift).
+    fn is_app_routable(app: &MixerApp, device_count: usize) -> bool {
+        device_count > 1 && !app.system && (!app.pids.is_empty() || app.route_guid.is_some())
     }
 
     /// Deterministically enumerates all `(dev_idx, app_idx, app_slot)` rows in unified display order.
@@ -1022,10 +1073,9 @@ impl CcView {
             }
             slot += 1 + dev.apps.len();
         }
-        out.sort_by(|&(d1, a1, _), &(d2, a2, _)| {
-            let x = &self.mixer[d1].apps[a1];
-            let y = &self.mixer[d2].apps[a2];
-            (x.system, x.name.to_lowercase(), &x.key).cmp(&(y.system, y.name.to_lowercase(), &y.key))
+        out.sort_by_cached_key(|&(d, a, _)| {
+            let app = &self.mixer[d].apps[a];
+            (app.system, app.name.to_lowercase(), app.key.clone())
         });
         out
     }
@@ -1033,11 +1083,12 @@ impl CcView {
     /// Deterministically resolves secondary mirror slider slot `mirror_idx` to
     /// `(app_key, route_guid, primary_device_id, mirror_device_id, volume, muted)`.
     fn mirror_slider_at(&self, mirror_idx: usize) -> Option<(String, Option<String>, String, String, f32, bool)> {
+        let dev_count = self.mixer.len();
         let mut cursor = 0usize;
         for (dev_idx, app_idx, _) in self.sorted_unified_apps() {
             let dev = &self.mixer[dev_idx];
             let app = &dev.apps[app_idx];
-            if app.system {
+            if !Self::is_app_routable(app, dev_count) {
                 continue;
             }
             let Some(mirrors) = self.mixer_mirrors.get(&app.key) else {
@@ -1067,10 +1118,11 @@ impl CcView {
 
     /// Total number of extra per-peripheral mirror sliders currently visible across all apps.
     fn mixer_mirror_slider_count(&self) -> usize {
+        let dev_count = self.mixer.len();
         let mut total = 0usize;
         for dev in &self.mixer {
             for app in &dev.apps {
-                if app.system {
+                if !Self::is_app_routable(app, dev_count) {
                     continue;
                 }
                 if let Some(mirrors) = self.mixer_mirrors.get(&app.key) {
@@ -1103,13 +1155,21 @@ impl CcView {
         sysstate::audio(cx).is_some_and(|a| a.available && a.devices.iter().any(|d| d.default && d.id == dev.id))
     }
 
-    /// The slider being dragged is the default output's: the sound card's, or the default device's in the mixer.
-    fn dragging_speaker(&self, cx: &App) -> bool {
-        match self.drag {
-            Some(SL_VOLUME) => true,
-            Some(which) if (SL_APP..SL_MIRROR).contains(&which) => self.mixer_slider(which - SL_APP).is_some_and(|(d, app)| app.is_none() && self.is_speaker(d, cx)),
+    /// Whether slider `which` controls the default system speaker (either the sound card slider
+    /// or the default peripheral's master slider inside the mixer).
+    fn is_speaker_slider(&self, which: usize, cx: &App) -> bool {
+        match which {
+            SL_VOLUME => true,
+            w if (SL_APP..SL_MIRROR).contains(&w) => {
+                self.mixer_slider(w - SL_APP).is_some_and(|(d, app)| app.is_none() && self.is_speaker(d, cx))
+            }
             _ => false,
         }
+    }
+
+    /// The slider being dragged is the default output's: the sound card's, or the default device's in the mixer.
+    fn dragging_speaker(&self, cx: &App) -> bool {
+        self.drag.is_some_and(|w| self.is_speaker_slider(w, cx))
     }
 
     /// Frames come from the window. Only a closing detail needs a deadline, cancelled if it reopens.
@@ -1173,6 +1233,37 @@ impl CcView {
         cx.notify();
     }
 
+    /// Ensures the Wi-Fi password input entity exists and focuses it for `ssid`.
+    fn open_wifi_password_input(&mut self, ssid: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.wifi_asking.as_deref() == Some(ssid) {
+            self.wifi_asking = None;
+            return;
+        }
+        let input = match &self.wifi_input {
+            Some(input) => input.clone(),
+            None => {
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Şifre")).masked(true));
+                self._subs.push(cx.subscribe_in(&input, window, |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
+                    InputEvent::PressEnter { .. } => this.submit_wifi_password(window, cx),
+                    InputEvent::Change if this.wifi_bad => {
+                        this.wifi_bad = false;
+                        cx.notify();
+                    }
+                    _ => {}
+                }));
+                self.wifi_input = Some(input.clone());
+                input
+            }
+        };
+        input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        self.wifi_asking = Some(ssid.to_string());
+        self.wifi_bad = false;
+        self.wifi_auto = true;
+    }
+
     /// A click on a network of the list: the connected one is left; one Windows can connect by itself (saved, or open) is
     /// connected; one that wants a password gets a field under its row when it is a home network (`Network::takes_typed_password`),
     /// and goes to Windows' own Wi-Fi page when it is another kind.
@@ -1191,36 +1282,7 @@ impl CcView {
             self.joining = Some((ssid.to_string(), Instant::now()));
             self.redraw_in(JOIN_WAIT + Duration::from_millis(100), cx);
         } else if n.takes_typed_password() {
-            // (pressed again: the field goes)
-            if self.wifi_asking.as_deref() == Some(ssid) {
-                self.wifi_asking = None;
-            } else {
-                let input = match &self.wifi_input {
-                    Some(input) => input.clone(),
-                    None => {
-                        let input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Şifre")).masked(true));
-                        self._subs.push(cx.subscribe_in(&input, window, |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
-                            InputEvent::PressEnter { .. } => this.submit_wifi_password(window, cx),
-                            InputEvent::Change => {
-                                if this.wifi_bad {
-                                    this.wifi_bad = false;
-                                    cx.notify();
-                                }
-                            }
-                            _ => {}
-                        }));
-                        self.wifi_input = Some(input.clone());
-                        input
-                    }
-                };
-                input.update(cx, |s, cx| {
-                    s.set_value("", window, cx);
-                    s.focus(window, cx);
-                });
-                self.wifi_asking = Some(ssid.to_string());
-                self.wifi_bad = false;
-                self.wifi_auto = true;
-            }
+            self.open_wifi_password_input(ssid, window, cx);
             self.refit(cx);
         } else {
             return self.open_settings("ms-settings:network-wifi", cx);
@@ -1323,13 +1385,7 @@ impl CcView {
                     break;
                 }
                 cx.background_executor().timer(IN_USE_POLL).await;
-                // (the mixer too, while the list of outputs is out: a program that began to play gets its row)
-                let Ok(shown) = this.update(cx, |me, cx| {
-                    if me.shown && me.is_open(Detail::Mixer) {
-                        me.read_mixer(cx);
-                    }
-                    me.shown
-                }) else {
+                let Ok(shown) = this.update(cx, |me, _| me.shown) else {
                     break;
                 };
                 if !shown {
@@ -1357,31 +1413,44 @@ impl CcView {
         self._tasks = vec![events, poll, seen, tick];
     }
 
+    fn apply_media_snapshot(&mut self, m: MediaSnapshot) {
+        let id = m.session.as_ref().and_then(|s| s.artwork.as_ref()).map(|a| a.id);
+        match (id, self.art.as_ref().map(|a| a.0)) {
+            (None, _) => self.art = None,
+            (Some(id), cur) if cur != Some(id) => {
+                self.art = m.session.as_ref().and_then(|s| s.artwork.as_deref()).and_then(art_image).map(|i| (id, i));
+            }
+            _ => {}
+        }
+        self.media = Some(m);
+    }
+
+    fn apply_brightness_snapshot(&mut self, list: Vec<BrightnessSnapshot>) {
+        for (i, b) in list.into_iter().enumerate() {
+            let old = self.brightness.get(i).copied();
+            if self.drag != Some(SL_SCREEN + i) && (b.available || !old.is_some_and(|o| o.available)) {
+                if i < self.brightness.len() {
+                    self.brightness[i] = b;
+                } else {
+                    self.brightness.push(b);
+                }
+            }
+        }
+    }
+
     fn apply(&mut self, ev: Ev, cx: &mut Context<Self>) {
         match ev {
-            Ev::Media(m) => {
-                // the picture GPUI draws is made once per artwork, here (the pixels were decoded and cut down on the media thread)
-                let id = m.session.as_ref().and_then(|s| s.artwork.as_ref()).map(|a| a.id);
-                match (id, self.art.as_ref().map(|a| a.0)) {
-                    (None, _) => self.art = None,
-                    (Some(id), cur) if cur != Some(id) => {
-                        self.art = m.session.as_ref().and_then(|s| s.artwork.as_deref()).and_then(art_image).map(|i| (id, i));
-                    }
-                    _ => {}
-                }
-                self.media = Some(m);
-            }
+            Ev::Media(m) => self.apply_media_snapshot(m),
             Ev::Mic(m) => {
                 if self.drag != Some(SL_MIC) {
                     self.mic_drag = None;
                 }
                 self.mic = Some(m);
             }
-            Ev::Mixer(mixer, mirrors) => {
-                // (a level being dragged or an in-flight route switch is not overwritten by an older reading)
+            Ev::Mixer(epoch, mixer, mirrors) => {
+                // Discard stale readings started before a local drag/mute/route mutation.
                 let routing = self.mixer_route_until.is_some_and(|t| Instant::now() < t);
-                if !routing && !self.drag.is_some_and(|d| d >= SL_APP) {
-                    self.mixer_drag = None;
+                if epoch == self.mixer_gen && !routing && !self.drag.is_some_and(|d| d >= SL_APP) {
                     self.mixer = mixer;
                     self.mixer_mirrors = mirrors;
                 }
@@ -1391,7 +1460,6 @@ impl CcView {
                 self.dark = dark;
                 self.power = power;
             }
-            // (Windows has said what was pressed for: the pressed state has done its work)
             Ev::Wifi(w) => {
                 if self.wifi_ask.is_some_and(|(on, _)| (w.power == RadioPower::On) == on) {
                     self.wifi_ask = None;
@@ -1408,21 +1476,7 @@ impl CcView {
                 self.bluetooth = Some(b);
             }
             Ev::Battery(b) => self.battery = Some(b),
-            // a value the user has just dragged to is not taken back by the monitor's old answer
-            // (DDC/CI misses a transfer now and then even after the retries: a monitor that answered before and does not now keeps its
-            // row rather than losing it for one opening)
-            Ev::Brightness(list) => {
-                for (i, b) in list.into_iter().enumerate() {
-                    let old = self.brightness.get(i).copied();
-                    if self.drag != Some(SL_SCREEN + i) && (b.available || !old.is_some_and(|o| o.available)) {
-                        if i < self.brightness.len() {
-                            self.brightness[i] = b;
-                        } else {
-                            self.brightness.push(b);
-                        }
-                    }
-                }
-            }
+            Ev::Brightness(list) => self.apply_brightness_snapshot(list),
         }
         self.drop_orphan_detail(cx);
         self.refit(cx);
@@ -1597,57 +1651,85 @@ impl CcView {
         }
     }
 
+    fn drag_speaker_slider(&mut self, fraction: f32, cx: &App) -> bool {
+        let a = sysstate::audio(cx);
+        let steps = a.as_ref().map_or(0, |a| a.steps);
+        let v = audio::slider_to_volume(fraction, steps);
+        let prev = self.vol_drag.or_else(|| a.as_ref().map(|a| audio::slider_to_volume(a.volume, steps)));
+        let unmute = a.is_some_and(|a| a.muted) && v > 0.0;
+        if self.vol_drag != Some(v) {
+            self.vol_drag = Some(v);
+            audio::set_volume(fraction);
+            if unmute {
+                audio::set_muted(false);
+            }
+            return prev != Some(v) || unmute;
+        }
+        false
+    }
+
+    fn drag_mirror_slider(&mut self, mirror_idx: usize, fraction: f32) {
+        let Some((app_key, route_guid, primary_dev, mirror_dev, _, _)) = self.mirror_slider_at(mirror_idx) else {
+            return;
+        };
+        let level = fraction.clamp(0.0, 1.0);
+        self.mixer_gen = self.mixer_gen.wrapping_add(1);
+        appvolume::set_app_mirror_level(&app_key, route_guid.as_deref(), &primary_dev, &mirror_dev, level);
+        if let Some(list) = self.mixer_mirrors.get_mut(&app_key)
+            && let Some(entry) = list.iter_mut().find(|(id, _, _)| *id == mirror_dev)
+        {
+            entry.1 = level;
+            if level > 0.0 {
+                entry.2 = false;
+            }
+        }
+    }
+
+    fn drag_mixer_slider(&mut self, slot: usize, fraction: f32, cx: &mut Context<Self>) -> bool {
+        let Some((dev_idx, app_idx)) = cc_model::mixer_slot(&self.mixer_apps(), slot) else {
+            return false;
+        };
+        let Some(dev) = self.mixer.get(dev_idx) else {
+            return false;
+        };
+        if app_idx.is_none() && self.is_speaker(dev, cx) {
+            return self.drag_to(SL_VOLUME, fraction, cx);
+        }
+        let device = dev.id.clone();
+        let key = app_idx.and_then(|i| dev.apps.get(i)).map(|a| a.key.clone());
+        let level = fraction.clamp(0.0, 1.0);
+        self.mixer_gen = self.mixer_gen.wrapping_add(1);
+        match &key {
+            Some(k) => appvolume::set_mixer_level(&device, k, level),
+            None => appvolume::set_device_level(&device, level),
+        }
+        if let Some(d) = self.mixer.get_mut(dev_idx) {
+            match app_idx {
+                Some(i) => {
+                    if let Some(a) = d.apps.get_mut(i) {
+                        a.level.volume = level;
+                        if level > 0.0 {
+                            a.level.muted = false;
+                        }
+                    }
+                }
+                None => {
+                    d.level.volume = level;
+                    if level > 0.0 {
+                        d.level.muted = false;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn drag_to(&mut self, which: usize, fraction: f32, cx: &mut Context<Self>) -> bool {
         let mut volume_changed = false;
         match which {
-            SL_VOLUME => {
-                let a = sysstate::audio(cx);
-                let steps = a.as_ref().map_or(0, |a| a.steps);
-                let v = audio::slider_to_volume(fraction, steps);
-                let prev = self.vol_drag.or_else(|| a.as_ref().map(|a| audio::slider_to_volume(a.volume, steps)));
-                let unmute = a.is_some_and(|a| a.muted) && v > 0.0;
-                if self.vol_drag != Some(v) {
-                    self.vol_drag = Some(v);
-                    audio::set_volume(fraction);
-                    // like Windows' own slider: raising the volume of a muted speaker unmutes it
-                    if unmute {
-                        audio::set_muted(false);
-                    }
-                    volume_changed = prev != Some(v) || unmute;
-                }
-            }
-            mirror if mirror >= SL_MIRROR => {
-                let Some((app_key, route_guid, primary_dev, mirror_dev, _, _)) = self.mirror_slider_at(mirror - SL_MIRROR) else {
-                    cx.notify();
-                    return false;
-                };
-                let level = fraction.clamp(0.0, 1.0);
-                appvolume::set_app_mirror_level(&app_key, route_guid.as_deref(), &primary_dev, &mirror_dev, level);
-                if let Some(list) = self.mixer_mirrors.get_mut(&app_key)
-                    && let Some(entry) = list.iter_mut().find(|(id, _, _)| *id == mirror_dev)
-                {
-                    entry.1 = level;
-                    if level > 0.0 {
-                        entry.2 = false;
-                    }
-                }
-            }
-            app if app >= SL_APP => {
-                let Some((device, key, speaker)) = self.mixer_slider(app - SL_APP).map(|(d, a)| (d.id.clone(), a.map(|a| a.key.clone()), a.is_none() && self.is_speaker(d, cx))) else {
-                    cx.notify();
-                    return false;
-                };
-                // (the default output's own slider is the sound card's: its rounding, its unmuting, and its echo kept off)
-                if speaker {
-                    return self.drag_to(SL_VOLUME, fraction, cx);
-                }
-                let level = fraction.clamp(0.0, 1.0);
-                match &key {
-                    Some(k) => appvolume::set_mixer_level(&device, k, level),
-                    None => appvolume::set_device_level(&device, level),
-                }
-                self.mixer_drag = Some(((device, key), level));
-            }
+            SL_VOLUME => volume_changed = self.drag_speaker_slider(fraction, cx),
+            mirror if mirror >= SL_MIRROR => self.drag_mirror_slider(mirror - SL_MIRROR, fraction),
+            app if app >= SL_APP => volume_changed = self.drag_mixer_slider(app - SL_APP, fraction, cx),
             SL_MIC => {
                 let steps = self.mic.as_ref().map_or(0, |a| a.steps);
                 let v = audio::slider_to_volume(fraction, steps);
@@ -1689,7 +1771,7 @@ impl CcView {
         for _ in 0..notches.unsigned_abs() {
             frac = cc_model::slider_key(frac, key, false, parts).unwrap_or(frac);
         }
-        if self.drag_to(which, frac, cx) && which == SL_VOLUME {
+        if self.drag_to(which, frac, cx) && self.is_speaker_slider(which, cx) {
             self.play_volume_chime_step(cx);
         }
     }
@@ -1834,6 +1916,7 @@ impl CcView {
 
     fn render_tiles(&self, look: &Look, words: Words, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let net = sysstate::network(cx);
+        let net_fallback = net.clone().unwrap_or_default();
         let tiles = self.tiles_now(cx);
         let mut items: Vec<AnyElement> = Vec::new();
         for t in tiles {
@@ -1850,10 +1933,7 @@ impl CcView {
                         let text = cc_model::wired_text(on, net.as_ref(), words);
                         self.tile("cc-network", L::EthernetPort, text, None, look, act, Some(Switch::Wired), cx)
                     }
-                    None => {
-                        let n = net.clone().unwrap_or_default();
-                        self.tile("cc-network", cc_model::network_icon(network::glyph(&n)), cc_model::network_text(&n, words), None, look, act, None, cx)
-                    }
+                    None => self.tile("cc-network", cc_model::network_icon(network::glyph(&net_fallback)), cc_model::network_text(&net_fallback, words), None, look, act, None, cx),
                 },
                 Tile::Bluetooth => {
                     let b = self.bt_now().unwrap_or_default();
@@ -1977,15 +2057,13 @@ impl CcView {
     }
 
 
-    /// The level a slider of the mixer shows: the default output's own is the sound card's; another is the one being dragged to,
-    /// else what was read.
+    /// The level a slider of the mixer shows: the default output's own is the sound card's;
+    /// every other reads straight from `self.mixer` (updated optimistically on drags).
     fn mixer_level(&self, dev: &MixerDevice, app: Option<&MixerApp>, cx: &App) -> f32 {
         if app.is_none() && self.is_speaker(dev, cx) {
             return self.slider_state(SL_VOLUME, cx).map_or(dev.level.volume, |(f, _)| f);
         }
-        let key = (dev.id.as_str(), app.map(|a| a.key.as_str()));
-        let read = app.map_or(dev.level.volume, |a| a.level.volume);
-        self.mixer_drag.as_ref().filter(|((d, n), _)| (d.as_str(), n.as_deref()) == key).map_or(read, |(_, v)| *v)
+        app.map_or(dev.level.volume, |a| a.level.volume)
     }
 
     /// Whether a slider of the mixer is muted (its symbol says so): the default output's as the sound card knows it.
@@ -1993,10 +2071,7 @@ impl CcView {
         if app.is_none() && self.is_speaker(dev, cx) {
             return sysstate::audio(cx).is_some_and(|a| a.muted);
         }
-        // (a level above nothing that was just dragged to took the mute off: `appvolume::set_mixer_level`)
-        let key = (dev.id.as_str(), app.map(|a| a.key.as_str()));
-        let raised = self.mixer_drag.as_ref().is_some_and(|((d, n), v)| (d.as_str(), n.as_deref()) == key && *v > 0.0);
-        !raised && app.map_or(dev.level.muted, |a| a.level.muted)
+        app.map_or(dev.level.muted, |a| a.level.muted)
     }
 
     /// A slider `width` wide (the cards' are `SLIDER_W`; a mixer row's is narrower).
@@ -2040,7 +2115,7 @@ impl CcView {
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
                 let Some((frac, parts)) = this.slider_state(which, cx) else { return };
                 if let Some(f) = cc_model::slider_key(frac, ev.keystroke.key.as_str(), ev.keystroke.modifiers.shift, parts) {
-                    if this.drag_to(which, f, cx) && which == SL_VOLUME {
+                    if this.drag_to(which, f, cx) && this.is_speaker_slider(which, cx) {
                         this.play_volume_chime_step(cx);
                     }
                     cx.stop_propagation();
@@ -2077,7 +2152,7 @@ impl CcView {
 
     fn drag_ended(&mut self, cx: &mut Context<Self>) {
         if let Some(which) = self.drag.take() {
-            if which == SL_VOLUME && volume_preview_wanted(cx) {
+            if self.is_speaker_slider(which, cx) && volume_preview_wanted(cx) {
                 self.play_volume_chime();
             }
             cx.notify();
@@ -2176,11 +2251,11 @@ impl CcView {
     /// The input devices: as the outputs (`detail_outputs`), for the microphone.
     fn detail_inputs(&self, look: &Look, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
         let devices = self.mic.as_ref().map(|a| a.devices.clone()).unwrap_or_default();
-        let mut rows = Vec::new();
-        for (i, d) in devices.iter().enumerate() {
-            let id = d.id.clone();
+        let mut rows = Vec::with_capacity(devices.len() + 1);
+        for (i, d) in devices.into_iter().enumerate() {
+            let id = d.id;
             let click: Option<RowClick> = (!d.default).then(|| Rc::new(move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.choose_input(&id, window, cx)) as RowClick);
-            rows.push(self.detail_row(("cc-input", i), d.default.then_some(L::Check), d.name.clone(), None, None, look, click, cx));
+            rows.push(self.detail_row(("cc-input", i), d.default.then_some(L::Check), d.name, None, None, look, click, cx));
         }
         rows.push(self.detail_link("cc-mic-settings", t!("Ses ayarları"), "ms-settings:sound", look, cx));
         (self.detail_head(t!("Giriş aygıtları").to_string(), None, look, cx), rows)
@@ -2266,11 +2341,11 @@ impl CcView {
     /// it the default output), then Windows' own sound page.
     fn detail_outputs(&self, look: &Look, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
         let devices = sysstate::audio(cx).map(|a| a.devices).unwrap_or_default();
-        let mut rows = Vec::new();
-        for (i, d) in devices.iter().enumerate() {
-            let id = d.id.clone();
+        let mut rows = Vec::with_capacity(devices.len() + 1);
+        for (i, d) in devices.into_iter().enumerate() {
+            let id = d.id;
             let click: Option<RowClick> = (!d.default).then(|| Rc::new(move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.choose_output(&id, window, cx)) as RowClick);
-            rows.push(self.detail_row(("cc-device", i), d.default.then_some(L::Check), d.name.clone(), None, None, look, click, cx));
+            rows.push(self.detail_row(("cc-device", i), d.default.then_some(L::Check), d.name, None, None, look, click, cx));
         }
         rows.push(self.detail_link("cc-sound-settings", t!("Ses ayarları"), "ms-settings:sound", look, cx));
         (self.detail_head(t!("Çıkış aygıtları").to_string(), None, look, cx), rows)
@@ -2345,7 +2420,8 @@ impl CcView {
                 .into_any_element(),
         );
 
-        let app_slider_w = (inner_w - 2.0 * MIXER_COL_PAD - MIXER_ROW_GAP - MIXER_VALUE_W).max(MIXER_MIN_SLIDER_W);
+        // Subtract 2 px for the card's 1 px left/right border so 100% never clips on the right edge.
+        let app_slider_w = (inner_w - 2.0 * MIXER_COL_PAD - 2.0 - MIXER_ROW_GAP - MIXER_VALUE_W).max(MIXER_MIN_SLIDER_W);
         if unified_apps.is_empty() {
             rows.push(
                 div()
@@ -2423,9 +2499,8 @@ impl CcView {
                 .text_xs()
                 .text_color(secondary)
                 .child("Usar")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.choose_output(&pick_id, window, cx);
-                    this.read_mixer(cx);
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.choose_mixer_default(&pick_id, cx);
                 }))
                 .into_any_element()
         };
@@ -2636,7 +2711,7 @@ impl CcView {
             }));
 
         let mirrors = self.mixer_mirrors.get(&app.key);
-        let routable = !app.system && (!app.pids.is_empty() || app.route_guid.is_some()) && all_targets.len() > 1;
+        let routable = Self::is_app_routable(app, all_targets.len());
         let mut active_mirrors: Vec<(usize, &str, &str, L, f32, bool)> = Vec::new();
         let mut chips: Vec<AnyElement> = Vec::new();
         if routable {
@@ -2651,7 +2726,7 @@ impl CcView {
                     active_mirrors.push((*mirror_cursor, tid.as_str(), tlabel.as_str(), *ticon, mvol, mmuted));
                     *mirror_cursor += 1;
                 }
-                chips.push(self.render_output_chip(slot * 16 + t_idx, &dev.id, app, tid, tlabel, *ticon, is_on, look, cx));
+                chips.push(self.render_output_chip(slot * 64 + t_idx, &dev.id, app, tid, tlabel, *ticon, is_on, look, cx));
             }
         }
         let active_count = 1 + active_mirrors.len();
@@ -2890,45 +2965,51 @@ impl CcView {
             .into_any_element()
     }
 
+    fn wifi_network_rows(&self, networks: Vec<rf_win::sysstatus::wifi::Network>, look: &Look, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows = Vec::with_capacity(networks.len());
+        for (i, n) in networks.into_iter().enumerate() {
+            let joining = self.joining.as_ref().is_some_and(|(s, at)| *s == n.ssid && at.elapsed() < JOIN_WAIT);
+            let note = if n.connected {
+                Some(t!("Bağlı"))
+            } else if joining {
+                Some(t!("Bağlanıyor…"))
+            } else if n.known() {
+                Some(t!("Kayıtlı"))
+            } else {
+                None
+            };
+            let asking_here = self.wifi_asking.as_deref() == Some(n.ssid.as_str());
+            let lock_mark = n.needs_password().then_some(L::Lock);
+            let bars = n.bars;
+            let ssid_click = n.ssid;
+            let ssid_label = ssid_click.to_owned();
+            let click: RowClick = Rc::new(move |this, window, cx| this.choose_network(&ssid_click, window, cx));
+            rows.push(self.detail_row(("cc-wifi-net", i), Some(cc_model::signal_icon(bars)), ssid_label, note.map(str::to_string), lock_mark, look, Some(click), cx));
+            if asking_here {
+                rows.extend(self.wifi_password_row(look, cx));
+                rows.push(self.wifi_auto_row(look, cx));
+            }
+        }
+        rows
+    }
+
     /// Wi-Fi: its switch, the networks in range (see `choose_network` for what a click does), Windows' Wi-Fi page.
     fn detail_wifi(&self, look: &Look, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
         let w = self.wifi_now().unwrap_or_default();
+        let power = w.power;
+        let listing = w.listing;
         let mut rows = Vec::new();
-        match w.power {
+        match power {
             RadioPower::Disabled => rows.push(self.detail_line(t!("Kullanılamıyor"), look)),
             RadioPower::Off => rows.push(self.detail_line(t!("Wi-Fi kapalı"), look)),
-            RadioPower::On if w.listing == Listing::Denied => {
-                // (the names of the networks in range are location data to Windows: with location off it does not give them)
+            RadioPower::On if listing == Listing::Denied => {
                 rows.push(self.detail_line(t!("Ağları listelemek için Windows'ta konum izni gerekiyor"), look));
                 rows.push(self.detail_link("cc-wifi-location", t!("Konum ayarları"), "ms-settings:privacy-location", look, cx));
             }
             RadioPower::On if w.networks.is_empty() => rows.push(self.detail_line(t!("Ağlar aranıyor…"), look)),
-            RadioPower::On => {
-                for (i, n) in w.networks.iter().enumerate() {
-                    let joining = self.joining.as_ref().is_some_and(|(s, at)| *s == n.ssid && at.elapsed() < JOIN_WAIT);
-                    let note = if n.connected {
-                        Some(t!("Bağlı"))
-                    } else if joining {
-                        Some(t!("Bağlanıyor…"))
-                    } else if n.known() {
-                        Some(t!("Kayıtlı"))
-                    } else {
-                        None
-                    };
-                    let ssid = n.ssid.clone();
-                    let click: RowClick = Rc::new(move |this, window, cx| this.choose_network(&ssid, window, cx));
-                    rows.push(self.detail_row(("cc-wifi-net", i), Some(cc_model::signal_icon(n.bars)), n.ssid.clone(), note.map(str::to_string), n.needs_password().then_some(L::Lock), look, Some(click), cx));
-                    // the network whose password is asked for: the field, right under its row
-                    if self.wifi_asking.as_deref() == Some(n.ssid.as_str()) {
-                        rows.extend(self.wifi_password_row(look, cx));
-                        rows.push(self.wifi_auto_row(look, cx));
-                    }
-                }
-            }
+            RadioPower::On => rows.extend(self.wifi_network_rows(w.networks, look, cx)),
         }
-        // a scan by hand: the list is scanned when it opens and Windows scans now and then, but a network just switched on (a phone's
-        // hotspot) showed only after closing and opening the list again (Discord, 2026-12-14)
-        if w.power == RadioPower::On && w.listing != Listing::Denied {
+        if power == RadioPower::On && listing != Listing::Denied {
             let click: RowClick = Rc::new(|this, _, cx| {
                 if let Some(live) = &this.live {
                     live.wifi.scan();
@@ -2938,9 +3019,7 @@ impl CcView {
             rows.push(self.detail_row(("cc-wifi-rescan", 0), Some(L::RotateCw), t!("Ağları yeniden ara").to_string(), None, None, look, Some(click), cx));
         }
         rows.push(self.detail_link("cc-wifi-settings", t!("Wi-Fi ayarları"), "ms-settings:network-wifi", look, cx));
-        // (no "Wi-Fi 6E" / "Bluetooth 5.4" in the tiles and their headings: the user, 2026-12-15, take the versions out; the
-        // reading stays in `cc_model` for a later use)
-        (self.detail_head("Wi-Fi".into(), Some((RadioKind::WiFi, w.power)), look, cx), rows)
+        (self.detail_head("Wi-Fi".into(), Some((RadioKind::WiFi, power)), look, cx), rows)
     }
 
     /// "Connect automatically", under the password's field. The field gets the keyboard back after a press: the row takes it, and
@@ -2992,56 +3071,61 @@ impl CcView {
         )
     }
 
+    fn bt_device_rows(&self, devices: Vec<rf_win::sysstatus::bluetooth::Device>, look: &Look, words: Words, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows = Vec::with_capacity(devices.len());
+        for (i, d) in devices.into_iter().enumerate() {
+            let icon = if d.audio {
+                L::Headphones
+            } else if d.connected {
+                L::BluetoothConnected
+            } else {
+                L::Bluetooth
+            };
+            let busy = self
+                .bt_busy
+                .as_ref()
+                .filter(|(a, connect, at)| d.address.as_deref() == Some(a.as_str()) && at.elapsed() < BT_WAIT && *connect != d.connected)
+                .map(|(_, connect, _)| *connect);
+            let state = match busy {
+                Some(true) => Some(t!("Bağlanıyor…")),
+                Some(false) => Some(t!("Bağlantı kesiliyor…")),
+                None => d.connected.then(|| crate::i18n::t(cc_model::bt_connected_key(d.voice, d.music))),
+            };
+            let battery = d.battery.filter(|_| d.connected).map(|level| (words.pct)(level));
+            let click: Option<RowClick> = d.address.filter(|_| d.audio).map(|address| {
+                let connected = d.connected;
+                Rc::new(move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| this.choose_bt(&address, connected, cx)) as RowClick
+            });
+            let row = match state {
+                Some(state) => {
+                    let body = v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().line_height(px(15.)).truncate().child(d.name))
+                        .child(div().text_size(px(11.)).line_height(px(13.)).text_color(look.pal.text_secondary().hsla()).truncate().child(state));
+                    self.detail_row_body(("cc-bt-device", i), Some(icon), body, battery, None, look, click, cx)
+                }
+                None => self.detail_row(("cc-bt-device", i), Some(icon), d.name, battery, None, look, click, cx),
+            };
+            rows.push(row);
+        }
+        rows
+    }
+
     /// Bluetooth: its switch, the paired devices (which are connected, the battery of the ones that report one; a headset or a
     /// speaker is a choice: a click connects its sound or lets it go), Windows' Bluetooth page.
     fn detail_bluetooth(&self, look: &Look, words: Words, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
         let b = self.bt_now().unwrap_or_default();
+        let power = b.power;
         let mut rows = Vec::new();
-        match b.power {
+        match power {
             RadioPower::Disabled => rows.push(self.detail_line(t!("Kullanılamıyor"), look)),
             RadioPower::Off => rows.push(self.detail_line(t!("Bluetooth kapalı"), look)),
             RadioPower::On if b.devices.is_empty() => rows.push(self.detail_line(t!("Eşleşmiş cihaz yok"), look)),
-            RadioPower::On => {
-                for (i, d) in b.devices.iter().enumerate() {
-                    let icon = if d.audio {
-                        L::Headphones
-                    } else if d.connected {
-                        L::BluetoothConnected
-                    } else {
-                        L::Bluetooth
-                    };
-                    // what was asked of its sound a moment ago, while Bluetooth has not yet said so
-                    let busy = self.bt_busy.as_ref().filter(|(a, connect, at)| d.address.as_deref() == Some(a.as_str()) && at.elapsed() < BT_WAIT && *connect != d.connected).map(|(_, connect, _)| *connect);
-                    let state = match busy {
-                        Some(true) => Some(t!("Bağlanıyor…")),
-                        Some(false) => Some(t!("Bağlantı kesiliyor…")),
-                        None => d.connected.then(|| crate::i18n::t(cc_model::bt_connected_key(d.voice, d.music))),
-                    };
-                    // what it says goes under its name; the battery stands alone at the right, for a connected device only (Windows keeps
-                    // the last level of one that is gone, on a node that stays)
-                    let battery = d.battery.filter(|_| d.connected).map(|level| (words.pct)(level));
-                    let click: Option<RowClick> = d.address.clone().filter(|_| d.audio).map(|address| {
-                        let connected = d.connected;
-                        Rc::new(move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| this.choose_bt(&address, connected, cx)) as RowClick
-                    });
-                    let row = match state {
-                        Some(state) => {
-                            // (two lines in the height of one row, so that the card's height stays what `cc_model` counts)
-                            let body = v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().line_height(px(15.)).truncate().child(d.name.clone()))
-                                .child(div().text_size(px(11.)).line_height(px(13.)).text_color(look.pal.text_secondary().hsla()).truncate().child(state));
-                            self.detail_row_body(("cc-bt-device", i), Some(icon), body, battery, None, look, click, cx)
-                        }
-                        None => self.detail_row(("cc-bt-device", i), Some(icon), d.name.clone(), battery, None, look, click, cx),
-                    };
-                    rows.push(row);
-                }
-            }
+            RadioPower::On => rows.extend(self.bt_device_rows(b.devices, look, words, cx)),
         }
         rows.push(self.detail_link("cc-bt-settings", t!("Bluetooth ayarları"), "ms-settings:bluetooth", look, cx));
-        (self.detail_head("Bluetooth".into(), Some((RadioKind::Bluetooth, b.power)), look, cx), rows)
+        (self.detail_head("Bluetooth".into(), Some((RadioKind::Bluetooth, power)), look, cx), rows)
     }
 
     /// The connection that is not Wi-Fi (the cable): its state and the machine's address on it, Windows' network page.
@@ -3049,9 +3133,8 @@ impl CcView {
         let n = sysstate::network(cx).unwrap_or_default();
         let mut rows = Vec::new();
         for (i, r) in cc_model::network_rows(&n, words).into_iter().enumerate() {
-            // (the modem's row is a way to its own pages: a click opens them in the browser)
             let (mark, click) = match r.open {
-                Some(page) => (Some(L::ExternalLink), Some(Rc::new(move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| this.open_link(page.clone(), cx)) as RowClick)),
+                Some(page) => (Some(L::ExternalLink), Some(make_link_click(page))),
                 None => (None, None),
             };
             rows.push(self.detail_row(("cc-net-row", i), None, r.name, Some(r.value), mark, look, click, cx));
@@ -3137,6 +3220,41 @@ impl CcView {
             .into_any_element()
     }
 
+    fn render_screen_head(&self, i: usize, several: bool, is_open: bool, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        if !several {
+            return div()
+                .size(px(cc_model::HEAD))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Icon::new(L::Sun).size(px(16.)).text_color(look.pal.text().hsla()))
+                .into_any_element();
+        }
+        let (stop, ring) = (self.stop("cc-screen", i, cx), look.accent);
+        let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
+        div()
+            .id(("cc-screen", i))
+            .size(px(cc_model::HEAD))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border_2()
+            .border_color(transparent_black())
+            .cursor_pointer()
+            .track_focus(&stop)
+            .focus_visible(move |s| s.border_color(ring))
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .when(is_open, |d| d.bg(look.accent).text_color(look.on_accent))
+            .when(!is_open, |d| d.bg(look.pal.field_fill().hsla()).hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
+            .child(format!("{}", i + 1))
+            .on_click(cx.listener(move |this, _, _, cx| this.press_screen(i, cx)))
+            .into_any_element()
+    }
+
     fn render_brightness(
         &self,
         panel_width: f32,
@@ -3150,7 +3268,6 @@ impl CcView {
         let now = self.now_ms();
         let secondary = look.pal.text_secondary().hsla();
         let several = screens.len() > 1;
-        // the display that has the slider: the one last pressed while it answers, else the first
         let open = if screens.iter().any(|(i, _)| *i == self.bright_swap.open()) { self.bright_swap.open() } else { screens[0].0 };
         let moving = self.bright_swap.open() == open;
         let inner_width = cc_model::card_inner_width(panel_width);
@@ -3160,34 +3277,7 @@ impl CcView {
         for (i, b) in screens {
             let is_open = i == open;
             let share = if several && moving { self.bright_swap.share(i, now) } else { f32::from(u8::from(is_open)) };
-            // its head: the sun for a lone display; with several, each display's number (the primary one is 1), lit on the one that
-            // has the slider, and a press on another's gives it the slider
-            let head = if several {
-                let (stop, ring) = (self.stop("cc-screen", i, cx), look.accent);
-                let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
-                div()
-                    .id(("cc-screen", i))
-                    .size(px(cc_model::HEAD))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .border_2()
-                    .border_color(transparent_black())
-                    .cursor_pointer()
-                    .track_focus(&stop)
-                    .focus_visible(move |s| s.border_color(ring))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(is_open, |d| d.bg(look.accent).text_color(look.on_accent))
-                    .when(!is_open, |d| d.bg(look.pal.field_fill().hsla()).hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
-                    .child((i + 1).to_string())
-                    .on_click(cx.listener(move |this, _, _, cx| this.press_screen(i, cx)))
-                    .into_any_element()
-            } else {
-                div().size(px(cc_model::HEAD)).flex_shrink_0().flex().items_center().justify_center().child(Icon::new(L::Sun).size(px(16.)).text_color(look.pal.text().hsla())).into_any_element()
-            };
+            let head = self.render_screen_head(i, several, is_open, look, cx);
             let mut item = h_flex().w(px(cc_model::swap_width(share, open_w))).h_full().flex_shrink_0().gap(px(cc_model::ROW_GAP)).items_center().overflow_hidden().child(head);
             if share > 0.02 {
                 item = item.child(self.slider_of(SL_SCREEN + i, b.fraction(), slider_w, look, cx));
@@ -3253,6 +3343,10 @@ fn open_uri(uri: &'static str) {
             log::warn!("control centre: cannot open {uri}");
         }
     });
+}
+
+fn make_link_click(page: String) -> RowClick {
+    Rc::new(move |this: &mut CcView, _: &mut Window, cx: &mut Context<CcView>| this.open_link(page.to_owned(), cx))
 }
 
 impl Render for CcView {

@@ -472,9 +472,84 @@ impl MirrorGain {
         (f32::from_bits(self.vol_bits.load(Ordering::Acquire)), self.muted.load(Ordering::Acquire))
     }
 
+    fn set_exact(&self, volume: f32, muted: bool) {
+        self.vol_bits.store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+        self.muted.store(muted, Ordering::Release);
+    }
+
     fn effective_gain(&self) -> f32 {
         let (v, m) = self.snapshot();
         if m { 0.0 } else { v }
+    }
+}
+
+/// RAII guard ensuring sibling capture/render threads always receive `stop=true` + `SetEvent`
+/// on any early return or failure so no `TIME_CRITICAL` thread can ever remain orphaned.
+struct StopSignalGuard {
+    stop: Arc<AtomicBool>,
+    stop_event: MirrorEventHandle,
+}
+
+impl Drop for StopSignalGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // SAFETY: `stop_event` stays valid until `ActiveWorker::shutdown` joins both threads.
+        unsafe {
+            let _ = SetEvent(self.stop_event.0);
+        }
+    }
+}
+
+struct ActiveRenderOut {
+    stream: EventRenderStream,
+    consumer: SpscConsumer,
+    asrc: AsrcResampler,
+    stereo_buf: Vec<f32>,
+    gain: Arc<MirrorGain>,
+    last_gain: f32,
+}
+
+/// Services one secondary output up to `max_queued_frames` (keeps WASAPI queue at 2.67–10 ms).
+// SAFETY: Caller ensures COM MTA is active on this render thread.
+unsafe fn pump_render_output(o: &mut ActiveRenderOut) {
+    // SAFETY: Owned WASAPI interfaces accessed strictly on this COM MTA thread.
+    unsafe {
+        let Ok(padding) = o.stream.client.GetCurrentPadding() else {
+            return;
+        };
+        let target_cap = o.stream.max_queued_frames.min(o.stream.buffer_frames);
+        let room = target_cap.saturating_sub(padding) as usize;
+        if room == 0 {
+            return;
+        }
+        let need_stereo = room * 2;
+        if o.stereo_buf.len() < need_stereo {
+            o.stereo_buf.resize(need_stereo, 0.0);
+        }
+        let ch = o.stream.channels as usize;
+        let Some(total_samples) = room.checked_mul(ch).filter(|&s| s <= isize::MAX as usize / std::mem::size_of::<f32>()) else {
+            return;
+        };
+        o.asrc.pull_stereo(&mut o.consumer, &mut o.stereo_buf[..need_stereo], room);
+        let target_gain = o.gain.effective_gain();
+        if target_gain <= 1e-6 && o.last_gain <= 1e-6 {
+            if let Ok(_ptr) = o.stream.render.GetBuffer(room as u32) {
+                let _ = o.stream.render.ReleaseBuffer(room as u32, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+            }
+            o.last_gain = 0.0;
+            return;
+        }
+        if (target_gain - o.last_gain).abs() > 1e-4 {
+            apply_ramp_interleaved(&mut o.stereo_buf[..need_stereo], 2, o.last_gain, target_gain);
+        } else if (target_gain - 1.0).abs() > 1e-4 {
+            scale_f32_in_place(&mut o.stereo_buf[..need_stereo], target_gain);
+        }
+        o.last_gain = target_gain;
+        if let Ok(ptr) = o.stream.render.GetBuffer(room as u32) {
+            let dst = std::slice::from_raw_parts_mut(ptr as *mut f32, total_samples);
+            expand_stereo_to_channels(&o.stereo_buf[..need_stereo], dst, ch);
+            let _ = o.stream.render.ReleaseBuffer(room as u32, 0);
+        }
     }
 }
 
@@ -489,6 +564,7 @@ fn run_render_hub(
     stop: Arc<AtomicBool>,
     stop_event: MirrorEventHandle,
 ) {
+    let _stop_guard = StopSignalGuard { stop: Arc::clone(&stop), stop_event };
     let _com = MirrorComMta::enter();
     // SAFETY: Raises render audio thread priority to `TIME_CRITICAL` for jitter-free callbacks.
     unsafe {
@@ -496,16 +572,7 @@ fn run_render_hub(
     }
     let _mmcss = MirrorMmcssGuard::enter_pro_audio();
 
-    struct ActiveOut {
-        stream: EventRenderStream,
-        consumer: SpscConsumer,
-        asrc: AsrcResampler,
-        stereo_buf: Vec<f32>,
-        gain: Arc<MirrorGain>,
-        last_gain: f32,
-    }
-
-    let mut outs: Vec<ActiveOut> = Vec::with_capacity(targets.len());
+    let mut outs: Vec<ActiveRenderOut> = Vec::with_capacity(targets.len());
     for (dev_id, seed, mut consumer, gain) in targets {
         match EventRenderStream::open(&dev_id, seed) {
             Ok(stream) => {
@@ -513,7 +580,7 @@ fn run_render_hub(
                 let asrc = AsrcResampler::new(capture_rate, stream.rate, ASRC_TARGET_MS);
                 let stereo_buf = Vec::with_capacity((stream.buffer_frames as usize).max(512) * 2);
                 let last_gain = gain.effective_gain();
-                outs.push(ActiveOut { stream, consumer, asrc, stereo_buf, gain, last_gain });
+                outs.push(ActiveRenderOut { stream, consumer, asrc, stereo_buf, gain, last_gain });
             }
             Err(e) => log::warn!("audio_mirror: render open failed on {dev_id}: {e}"),
         }
@@ -536,47 +603,9 @@ fn run_render_hub(
         if stop.load(Ordering::Acquire) || waited.0 == WAIT_OBJECT_0.0 {
             break;
         }
-        // Service every output up to `max_queued_frames` (keeps WASAPI queue at 2.67–10 ms, never 40 ms).
         for o in &mut outs {
-            // SAFETY: Owned WASAPI interfaces accessed strictly on this COM MTA thread.
-            unsafe {
-                let Ok(padding) = o.stream.client.GetCurrentPadding() else {
-                    continue;
-                };
-                let target_cap = o.stream.max_queued_frames.min(o.stream.buffer_frames);
-                let room = target_cap.saturating_sub(padding) as usize;
-                if room == 0 {
-                    continue;
-                }
-                let need_stereo = room * 2;
-                if o.stereo_buf.len() < need_stereo {
-                    o.stereo_buf.resize(need_stereo, 0.0);
-                }
-                let ch = o.stream.channels as usize;
-                let Some(total_samples) = room.checked_mul(ch).filter(|&s| s <= isize::MAX as usize / std::mem::size_of::<f32>()) else {
-                    continue;
-                };
-                o.asrc.pull_stereo(&mut o.consumer, &mut o.stereo_buf[..need_stereo], room);
-                let target_gain = o.gain.effective_gain();
-                if target_gain <= 1e-6 && o.last_gain <= 1e-6 {
-                    if let Ok(_ptr) = o.stream.render.GetBuffer(room as u32) {
-                        let _ = o.stream.render.ReleaseBuffer(room as u32, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
-                    }
-                    o.last_gain = 0.0;
-                    continue;
-                }
-                if (target_gain - o.last_gain).abs() > 1e-4 {
-                    apply_ramp_interleaved(&mut o.stereo_buf[..need_stereo], 2, o.last_gain, target_gain);
-                } else if (target_gain - 1.0).abs() > 1e-4 {
-                    scale_f32_in_place(&mut o.stereo_buf[..need_stereo], target_gain);
-                }
-                o.last_gain = target_gain;
-                if let Ok(ptr) = o.stream.render.GetBuffer(room as u32) {
-                    let dst = std::slice::from_raw_parts_mut(ptr as *mut f32, total_samples);
-                    expand_stereo_to_channels(&o.stereo_buf[..need_stereo], dst, ch);
-                    let _ = o.stream.render.ReleaseBuffer(room as u32, 0);
-                }
-            }
+            // SAFETY: COM MTA is active on this render thread.
+            unsafe { pump_render_output(o) };
         }
     }
 }
@@ -589,6 +618,7 @@ fn run_capture_worker(
     stop: Arc<AtomicBool>,
     stop_event: MirrorEventHandle,
 ) {
+    let _stop_guard = StopSignalGuard { stop: Arc::clone(&stop), stop_event };
     let _com = MirrorComMta::enter();
     // SAFETY: Raises capture audio thread priority to `TIME_CRITICAL` for immediate loopback drain.
     unsafe {
@@ -600,11 +630,6 @@ fn run_capture_worker(
         Ok(c) => c,
         Err(e) => {
             log::warn!("audio_mirror: process loopback failed for pid {target_pid}: {e}");
-            stop.store(true, Ordering::Release);
-            // SAFETY: Wakes sibling render threads so they exit cleanly when capture cannot start.
-            unsafe {
-                let _ = SetEvent(stop_event.0);
-            }
             return;
         }
     };
@@ -711,13 +736,19 @@ fn drain_capture_packets(capture: &IAudioCaptureClient, producers: &mut [SpscPro
 /// captures the app AND every browser/audio-utility child subprocess reliably.
 fn resolve_capture_root_pids(pids: &[u32], exe: Option<&Path>) -> Vec<u32> {
     let parent_map = crate::appvolume::process_parents_snapshot();
+    let fallback_pids = if pids.is_empty() {
+        exe.map(crate::appvolume::sibling_pids_for_exe).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let source_pids: &[u32] = if pids.is_empty() { &fallback_pids } else { pids };
     let target_exe = exe
         .map(|p| p.to_string_lossy().to_ascii_lowercase())
-        .or_else(|| pids.first().and_then(|&p| crate::tasklist::process_exe_path(p)).map(|p| p.to_string_lossy().to_ascii_lowercase()));
+        .or_else(|| source_pids.first().and_then(|&p| crate::tasklist::process_exe_path(p)).map(|p| p.to_string_lossy().to_ascii_lowercase()));
 
     let mut roots: Vec<u32> = Vec::new();
     let mut seen: HashSet<u32> = HashSet::new();
-    for &start_pid in pids {
+    for &start_pid in source_pids {
         if start_pid <= 4 {
             continue;
         }
@@ -783,6 +814,10 @@ struct AppMirrorEntry {
 impl AppMirrorEntry {
     fn any_alive(&self) -> bool {
         self.workers.iter().any(ActiveWorker::is_alive)
+    }
+
+    fn all_alive(&self) -> bool {
+        !self.workers.is_empty() && self.workers.iter().all(ActiveWorker::is_alive)
     }
 
     fn shutdown(self) {
@@ -894,7 +929,7 @@ pub fn set_external_mirrors(app_key: &str, pids: &[u32], exe: Option<&Path>, ext
     }
     if let Some(existing) = mgr.external.get(app_key)
         && existing.targets == cleaned
-        && existing.any_alive()
+        && existing.all_alive()
     {
         return true;
     }
@@ -936,6 +971,23 @@ pub fn set_mirror_muted(app_key: &str, device_id: &str, muted: bool) {
     let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
     let g = mgr.gain_for(app_key, device_id);
     g.set_muted(muted);
+}
+
+/// Saves an exact `(volume, muted)` pair for `(app_key, device_id)` without auto-unmuting
+/// (used when preserving a primary peripheral's state before switching primary outputs).
+pub fn save_device_level(app_key: &str, device_id: &str, volume: f32, muted: bool) {
+    let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    let g = mgr.gain_for(app_key, device_id);
+    g.set_exact(volume, muted);
+}
+
+/// Prunes closed JDK-Files media player entries (`session:*`) from `media_extras` and `levels`
+/// so long-running sessions never accumulate stale mirror state.
+pub fn prune_stale_media(live_keys: &HashSet<String>) {
+    let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    mgr.media_extras.retain(|k, _| live_keys.contains(k));
+    mgr.levels
+        .retain(|(k, _), _| !k.starts_with("session:") || live_keys.contains(k));
 }
 
 /// Reads the stored independent `(volume, muted)` level for `app_key` on `device_id`.

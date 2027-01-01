@@ -387,6 +387,21 @@ impl Unfold {
     }
 }
 
+fn wifi_detail_rows(wifi: Option<&WifiSnapshot>) -> usize {
+    match wifi {
+        Some(w) if w.power == Power::On && w.listing == Listing::Denied => 3,
+        Some(w) if w.power == Power::On && !w.networks.is_empty() => w.networks.len() + 1,
+        _ => 2,
+    }
+}
+
+fn bt_detail_rows(bt: Option<&BluetoothSnapshot>) -> usize {
+    match bt {
+        Some(b) if b.power == Power::On && !b.devices.is_empty() => b.devices.len() + 1,
+        _ => 2,
+    }
+}
+
 /// How many rows a detail has under its head, for what the sources say now (the view builds the same rows: a line that says why
 /// there is no list, the list, and the way to Windows' page as the last row).
 pub fn detail_rows(d: Detail, audio: Option<&AudioSnapshot>, mic: Option<&AudioSnapshot>, wifi: Option<&WifiSnapshot>, bt: Option<&BluetoothSnapshot>, net: Option<&NetworkSnapshot>) -> usize {
@@ -395,15 +410,8 @@ pub fn detail_rows(d: Detail, audio: Option<&AudioSnapshot>, mic: Option<&AudioS
         Detail::Inputs => mic.map_or(0, |a| a.devices.len()) + 1,
         // (the programs' rows are the panel's own to count: `mixer_rows`)
         Detail::Mixer => 0,
-        Detail::Wifi => match wifi {
-            Some(w) if w.power == Power::On && w.listing == Listing::Denied => 3,
-            Some(w) if w.power == Power::On && !w.networks.is_empty() => w.networks.len() + 1,
-            _ => 2,
-        },
-        Detail::Bluetooth => match bt {
-            Some(b) if b.power == Power::On && !b.devices.is_empty() => b.devices.len() + 1,
-            _ => 2,
-        },
+        Detail::Wifi => wifi_detail_rows(wifi),
+        Detail::Bluetooth => bt_detail_rows(bt),
         Detail::Network => net.map_or(0, |n| network_rows(n, Words { tr: |s| s, pct: |_| String::new() }).len()) + 1,
     }
 }
@@ -858,15 +866,16 @@ pub struct NetRow {
 /// one nobody here knows. The modem counts as the provider's: asked for a name, a modem asks the servers its provider gave it,
 /// unless somebody changed that in the modem itself, which this cannot see.
 pub fn dns_text(servers: &[String], gateway: Option<&str>, w: Words) -> String {
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<&str> = Vec::with_capacity(servers.len());
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(servers.len());
     for s in servers {
-        let name = match dns_owner(s, gateway) {
-            DnsOwner::Router => (w.tr)("Modem (İSS)").to_string(),
-            DnsOwner::Known(name) => name.to_string(),
-            DnsOwner::Local => (w.tr)("Yerel ağ").to_string(),
-            DnsOwner::Other => s.clone(),
+        let name: &str = match dns_owner(s, gateway) {
+            DnsOwner::Router => (w.tr)("Modem (İSS)"),
+            DnsOwner::Known(name) => name,
+            DnsOwner::Local => (w.tr)("Yerel ağ"),
+            DnsOwner::Other => s.as_str(),
         };
-        if !out.contains(&name) {
+        if seen.insert(name) {
             out.push(name);
         }
     }
@@ -1844,22 +1853,24 @@ mod tests {
     #[test]
     fn every_turkish_text_the_model_uses_has_an_english_pair() {
         // (tr_en panics on a missing pair; this walks every state)
-        for link in [Link::Disconnected, Link::Ethernet, Link::WiFi { name: "a".into(), bars: 4 }, Link::Cellular, Link::Other] {
-            for reach in [Reach::None, Reach::Local, Reach::Internet] {
-                let _ = network_text(&net(link.clone(), reach), EN);
+        for reach in [Reach::None, Reach::Local, Reach::Internet] {
+            for link in [Link::Disconnected, Link::Ethernet, Link::WiFi { name: "a".into(), bars: 4 }, Link::Cellular, Link::Other] {
+                let t = network_text(&net(link, reach), EN);
+                assert!(!t.title.is_empty() && !t.subtitle.is_empty());
             }
         }
         for p in [Power::Off, Power::On, Power::Disabled] {
-            let _ = bluetooth_text(&bt(p, &[]), EN);
+            assert!(!bluetooth_text(&bt(p, &[]), EN).subtitle.is_empty());
         }
         for (c, a, s) in [(false, false, false), (true, true, false), (false, true, false), (false, false, true)] {
-            let _ = battery_text(&bat(Some(40), c, a, s), EN);
+            assert!(!battery_text(&bat(Some(40), c, a, s), EN).subtitle.is_empty());
         }
         for bars in 0..=5 {
-            let _ = signal_word(bars, EN);
+            assert!(!signal_word(bars, EN).is_empty());
         }
-        let _ = sound_device_text(&AudioSnapshot::default(), EN);
-        let _ = media_lines(&MediaSession { app: String::new(), title: String::new(), artist: String::new(), playing: false, can_previous: false, can_next: false, can_toggle: false, artwork: None }, EN);
+        assert!(!sound_device_text(&AudioSnapshot::default(), EN).is_empty());
+        let media = media_lines(&MediaSession { app: String::new(), title: String::new(), artist: String::new(), playing: false, can_previous: false, can_next: false, can_toggle: false, artwork: None }, EN);
+        assert!(!media.1.is_empty());
     }
 }
 

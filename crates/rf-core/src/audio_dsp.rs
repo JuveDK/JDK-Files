@@ -521,6 +521,10 @@ impl AsrcResampler {
         self.max_fill_frames = (target_fill * 2.5)
             .max(f64::from(self.src_rate) * 0.026)
             .round() as usize;
+        self.max_fill_frames = self.max_fill_frames.max(self.prefill_frames * 2);
+        if self.priming {
+            self.avg_fill = target_fill;
+        }
     }
 
     pub fn src_rate(&self) -> u32 {
@@ -614,6 +618,9 @@ impl AsrcResampler {
             // Underrun: gracefully decay to zero (no pop) and re-prime cleanly.
             self.emit_fade_to_zero(dst, out_frames);
             self.priming = true;
+            self.phase = 0.0;
+            self.hist = [[0.0; 2]; 2];
+            self.fade_in_rem = self.fade_in_total;
             self.integral_ppm *= 0.5;
             return;
         }

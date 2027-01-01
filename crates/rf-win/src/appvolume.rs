@@ -105,9 +105,10 @@ pub fn notches_of_lines(lines: f32, lines_per_notch: u32) -> f32 {
 /// that was created after its child (`created`: a time that only has to order two processes; 0 when it is not known, which is taken
 /// on trust).
 pub fn owner_of(pid: u32, parent_of: &dyn Fn(u32) -> Option<u32>, created: &dyn Fn(u32) -> u64, has_window: &dyn Fn(u32) -> bool, stop: &[u32]) -> Option<u32> {
+    let stop_set: std::collections::HashSet<u32> = stop.iter().copied().collect();
     let mut at = pid;
     for _ in 0..DEPTH {
-        if at <= 4 || stop.contains(&at) {
+        if at <= 4 || stop_set.contains(&at) {
             return None;
         }
         if has_window(at) {
@@ -171,10 +172,11 @@ pub fn wheel_lines() -> u32 {
 
 /// The processes behind windows (a Store app's frame counts as the app inside it), each once.
 fn pids_of(windows: &[isize]) -> Vec<u32> {
+    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut out: Vec<u32> = Vec::new();
     for w in winops::refs(windows) {
         if let Some(pid) = winops::task_owner(w).and_then(|o| o.app_pid())
-            && !out.contains(&pid)
+            && seen.insert(pid)
         {
             out.push(pid);
         }
@@ -223,6 +225,26 @@ fn is_own_media_session(s: &Session) -> bool {
     !s.system && is_own_media_raw(&s.display_name, &s.grouping)
 }
 
+/// Returns true if `pid` belongs to this JDK-Files / `rustyfiles.exe` binary (either the
+/// `--shell` dock process or a sibling main explorer process).
+fn is_self_executable_pid(pid: u32) -> bool {
+    // SAFETY: `GetCurrentProcessId` is a lock-free Win32 getter.
+    if pid == unsafe { GetCurrentProcessId() } {
+        return true;
+    }
+    static SELF_EXE_LOWER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let self_exe = SELF_EXE_LOWER.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+    });
+    let Some(want) = self_exe.as_deref() else {
+        return false;
+    };
+    crate::tasklist::process_exe_path(pid)
+        .is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(want))
+}
+
 /// The output devices that are in use, each with its id (the system's own list: `EnumAudioEndpoints`).
 fn endpoints(en: &IMMDeviceEnumerator) -> Vec<(String, IMMDevice)> {
     let mut out = Vec::new();
@@ -269,11 +291,12 @@ fn device_sessions(dev: &IMMDevice, system: bool) -> Vec<Session> {
             let display_name = control.GetDisplayName().map(take_pwstr).unwrap_or_default();
             let grouping = control.GetGroupingParam().unwrap_or_default();
             // Hide our internal mirror sessions AND any unnamed/stale sessions belonging to
-            // our own `rustyfiles.exe` process so switching peripherals never spawns duplicate
-            // "rustyfiles" rows in the mixer. Named JDK-Files media players keep `OWN_MEDIA_MARKER`.
+            // ANY `rustyfiles.exe` process (both `--shell` dock and sibling explorer instances)
+            // so switching peripherals never spawns duplicate "rustyfiles" rows in the mixer.
+            // Named JDK-Files media players keep `OWN_MEDIA_MARKER` and stay individually visible.
             if grouping.data3 == crate::audio_mirror::MIRROR_SESSION_MARKER
                 || display_name == crate::audio_mirror::MIRROR_DISPLAY_TAG
-                || (!is_system && pid == GetCurrentProcessId() && !is_own_media_raw(&display_name, &grouping))
+                || (!is_system && !is_own_media_raw(&display_name, &grouping) && is_self_executable_pid(pid))
             {
                 continue;
             }
@@ -608,6 +631,8 @@ pub fn mixer_all_outputs() -> Vec<MixerDevice> {
     let valid: std::collections::HashSet<String> = devices.iter().map(|d| d.id.to_owned()).collect();
     let persisted = read_persisted_map(&rows, &devices);
     let clean = dedupe_across_devices(rows, &persisted, &valid);
+    let live_keys: std::collections::HashSet<String> = clean.iter().map(|(_, a)| a.key.to_owned()).collect();
+    crate::audio_mirror::prune_stale_media(&live_keys);
     mixer_devices_all(devices, clean)
 }
 
@@ -645,10 +670,35 @@ enum Target {
     Device(String),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum WriteOp {
     Volume(f32),
     Mute(bool),
+}
+
+/// Coalesced pending mixer mutations for one target so a rapid `Volume` + `Mute` burst
+/// preserves both changes in chronological order instead of dropping one.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct PendingOp {
+    volume: Option<f32>,
+    mute: Option<bool>,
+}
+
+impl PendingOp {
+    fn merge(&mut self, op: WriteOp) {
+        match op {
+            WriteOp::Volume(v) => {
+                let clamped = v.clamp(0.0, 1.0);
+                self.volume = Some(clamped);
+                if clamped > 0.0 {
+                    self.mute = Some(false);
+                }
+            }
+            WriteOp::Mute(m) => {
+                self.mute = Some(m);
+            }
+        }
+    }
 }
 
 /// The device of that id, when it is still there.
@@ -658,74 +708,79 @@ fn device_by_id(en: &IMMDeviceEnumerator, id: &str) -> Option<IMMDevice> {
     unsafe { en.GetDevice(PCWSTR(w.as_ptr())).ok() }
 }
 
-fn apply_session_op(s: &Session, op: WriteOp) {
+fn apply_session_pending(s: &Session, op: PendingOp) {
     // SAFETY: plain COM setters on an active session owned by caller.
     unsafe {
-        match op {
-            WriteOp::Volume(v) => {
-                let volume = v.clamp(0.0, 1.0);
-                let _ = s.volume.SetMasterVolume(volume, std::ptr::null());
-                if volume > 0.0 {
-                    let _ = s.volume.SetMute(false, std::ptr::null());
-                }
-            }
-            WriteOp::Mute(m) => {
-                let _ = s.volume.SetMute(m, std::ptr::null());
-            }
+        if let Some(v) = op.volume {
+            let _ = s.volume.SetMasterVolume(v.clamp(0.0, 1.0), std::ptr::null());
+        }
+        if let Some(m) = op.mute {
+            let _ = s.volume.SetMute(m, std::ptr::null());
         }
     }
 }
 
-fn apply_device_op(dev: &IMMDevice, op: WriteOp) {
+fn apply_device_pending(dev: &IMMDevice, op: PendingOp) {
     // SAFETY: plain COM setters on an activated `IAudioEndpointVolume`.
     unsafe {
         let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) else { return };
-        match op {
-            WriteOp::Volume(v) => {
-                let volume = v.clamp(0.0, 1.0);
-                let _ = ep.SetMasterVolumeLevelScalar(volume, std::ptr::null());
-                if volume > 0.0 {
-                    let _ = ep.SetMute(false, std::ptr::null());
-                }
-            }
-            WriteOp::Mute(m) => {
-                let _ = ep.SetMute(m, std::ptr::null());
-            }
+        if let Some(v) = op.volume {
+            let _ = ep.SetMasterVolumeLevelScalar(v.clamp(0.0, 1.0), std::ptr::null());
+        }
+        if let Some(m) = op.mute {
+            let _ = ep.SetMute(m, std::ptr::null());
         }
     }
 }
 
-fn apply_mixer_op(target: &Target, op: WriteOp) {
+fn apply_mixer_op(target: &Target, op: PendingOp) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let Some(en) = enumerator() else { return };
     match target {
         Target::App { device, key } => {
-            let Some(dev) = device_by_id(&en, device) else { return };
-            for s in device_sessions(&dev, true).iter().filter(|s| session_key(s) == *key) {
-                apply_session_op(s, op);
+            let mut applied = 0usize;
+            if let Some(dev) = device_by_id(&en, device) {
+                for s in device_sessions(&dev, true).iter().filter(|s| session_key(s) == *key) {
+                    apply_session_pending(s, op);
+                    applied += 1;
+                }
+            }
+            // Fallback for paused apps whose persisted AudioPolicyConfig remapped them to `device`
+            // while their inactive WASAPI session still lives on the previous peripheral.
+            if applied == 0 {
+                for (id, dev) in endpoints(&en) {
+                    if id.eq_ignore_ascii_case(device) {
+                        continue;
+                    }
+                    for s in device_sessions(&dev, true).iter().filter(|s| session_key(s) == *key) {
+                        apply_session_pending(s, op);
+                    }
+                }
             }
         }
         Target::Device(id) => {
             if let Some(dev) = device_by_id(&en, id) {
-                apply_device_op(&dev, op);
+                apply_device_pending(&dev, op);
             }
         }
     }
 }
 
-/// Sends a level or mute change to the mixer's thread, coalescing rapid drags per target.
+/// Sends a level or mute change to the mixer's thread, coalescing rapid drags per target
+/// without allowing `Volume` and `Mute` operations to clobber each other.
 fn queue_op(target: Target, op: WriteOp) {
     static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<(Target, WriteOp)>> = std::sync::OnceLock::new();
     let tx = QUEUE.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<(Target, WriteOp)>();
         let spawned = std::thread::Builder::new().name("rf-mixer".into()).spawn(move || {
-            while let Ok(first) = rx.recv() {
-                let mut latest: HashMap<Target, WriteOp> = HashMap::from([first]);
+            while let Ok((first_target, first_op)) = rx.recv() {
+                let mut latest: HashMap<Target, PendingOp> = HashMap::new();
+                latest.entry(first_target).or_default().merge(first_op);
                 while let Ok((target, op)) = rx.try_recv() {
-                    latest.insert(target, op);
+                    latest.entry(target).or_default().merge(op);
                 }
-                for (target, op) in latest {
-                    apply_mixer_op(&target, op);
+                for (target, pending) in latest {
+                    apply_mixer_op(&target, pending);
                 }
             }
         });
@@ -859,7 +914,7 @@ impl Drop for PolicyFactory {
 /// Collects every running PID whose executable path matches `exe` (case-insensitive) so
 /// multi-process apps (Opera, Chrome, Edge, Discord, Spotify, Electron) route every browser,
 /// renderer, and audio-utility subprocess together.
-fn sibling_pids_for_exe(exe: &std::path::Path) -> Vec<u32> {
+pub(crate) fn sibling_pids_for_exe(exe: &std::path::Path) -> Vec<u32> {
     let target = exe.to_string_lossy().to_ascii_lowercase();
     let mut out = Vec::new();
     for pid in parents().into_keys() {
@@ -879,11 +934,8 @@ fn sibling_pids_for_exe(exe: &std::path::Path) -> Vec<u32> {
 /// to `target_device_id` (`IMMDevice::GetId()` string). Runs safely off the UI thread.
 pub fn route_mixer_app(pids: &[u32], exe: Option<&std::path::Path>, route_guid: Option<&str>, target_device_id: &str) -> bool {
     if let Some(hex) = route_guid.filter(|s| !s.is_empty()) {
-        let dir = std::env::temp_dir().join("jdkfiles-audio-routes");
-        if std::fs::create_dir_all(&dir).is_err() {
-            return false;
-        }
-        return std::fs::write(dir.join(format!("{hex}.route")), target_device_id).is_ok();
+        crate::audio_mirror::record_media_mirrors(&format!("session:{hex}"), &[]);
+        return write_media_route_file(hex, target_device_id, None, &[]);
     }
     let mut all_pids: std::collections::HashSet<u32> = pids.iter().copied().filter(|&p| p > 4).collect();
     if let Some(exe_path) = exe {
@@ -909,18 +961,42 @@ pub fn route_mixer_app(pids: &[u32], exe: Option<&std::path::Path>, route_guid: 
     ok
 }
 
-fn write_media_route_file(hex: &str, primary_device_id: &str, extras: &[(String, f32, bool)]) -> bool {
+/// Atomically writes a `.route` command file for `rf-player` (write temp + rename) so the
+/// 25 ms player poller never observes a partially written or truncated file.
+fn write_media_route_file(
+    hex: &str,
+    primary_device_id: &str,
+    primary_override: Option<(f32, bool)>,
+    extras: &[(String, f32, bool)],
+) -> bool {
     let dir = std::env::temp_dir().join("jdkfiles-audio-routes");
     if std::fs::create_dir_all(&dir).is_err() {
         return false;
     }
     let mut payload = String::from(primary_device_id);
+    if let Some((vol, muted)) = primary_override {
+        use std::fmt::Write as _;
+        let _ = write!(&mut payload, "|{:.4}|{}", vol.clamp(0.0, 1.0), u8::from(muted));
+    }
     for (dev_id, vol, muted) in extras {
         use std::fmt::Write as _;
         let m = u8::from(*muted);
         let _ = write!(&mut payload, "\n{dev_id}|{:.4}|{m}", vol.clamp(0.0, 1.0));
     }
-    std::fs::write(dir.join(format!("{hex}.route")), payload).is_ok()
+    let dst = dir.join(format!("{hex}.route"));
+    let tmp = dir.join(format!("{hex}.route.tmp"));
+    if std::fs::write(&tmp, &payload).is_err() {
+        return false;
+    }
+    if std::fs::rename(&tmp, &dst).is_ok() {
+        return true;
+    }
+    let _ = std::fs::remove_file(&dst);
+    let ok = std::fs::rename(&tmp, &dst).is_ok();
+    if !ok {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    ok
 }
 
 /// Applies the complete set of active output peripherals for one mixer app:
@@ -928,6 +1004,8 @@ fn write_media_route_file(hex: &str, primary_device_id: &str, extras: &[(String,
 ///   or the primary WASAPI sink for JDK-Files media windows).
 /// - `extra_device_ids` play the exact same app simultaneously in low-latency sync (via native multi-sink
 ///   PCM fan-out for JDK-Files media players, or Windows 10/11 Process Loopback + event-driven WASAPI for external apps).
+/// - `promoted_level` optionally carries the exact `(volume, muted)` of a secondary peripheral promoted to primary.
+#[allow(clippy::too_many_arguments)]
 pub fn set_app_outputs(
     app_key: &str,
     pids: &[u32],
@@ -936,6 +1014,7 @@ pub fn set_app_outputs(
     primary_device_id: &str,
     extra_device_ids: &[String],
     change_primary: bool,
+    promoted_level: Option<(f32, bool)>,
 ) -> bool {
     let extras: Vec<String> = extra_device_ids
         .iter()
@@ -945,11 +1024,15 @@ pub fn set_app_outputs(
     if let Some(hex) = route_guid.filter(|s| !s.is_empty()) {
         crate::audio_mirror::record_media_mirrors(app_key, &extras);
         let states = crate::audio_mirror::media_mirror_states(app_key);
-        return write_media_route_file(hex, primary_device_id, &states);
+        return write_media_route_file(hex, primary_device_id, promoted_level, &states);
     }
     let mut ok = true;
     if change_primary {
         ok &= route_mixer_app(pids, exe, None, primary_device_id);
+        if let Some((vol, muted)) = promoted_level {
+            set_mixer_level(primary_device_id, app_key, vol);
+            set_mixer_muted(primary_device_id, app_key, muted);
+        }
     }
     let mirror_ok = crate::audio_mirror::set_external_mirrors(app_key, pids, exe, &extras);
     ok && mirror_ok
@@ -966,7 +1049,7 @@ pub fn set_app_mirror_level(
     crate::audio_mirror::set_mirror_level(app_key, mirror_device_id, volume);
     if let Some(hex) = route_guid.filter(|s| !s.is_empty()) {
         let states = crate::audio_mirror::media_mirror_states(app_key);
-        let _ = write_media_route_file(hex, primary_device_id, &states);
+        let _ = write_media_route_file(hex, primary_device_id, None, &states);
     }
 }
 
@@ -981,7 +1064,7 @@ pub fn set_app_mirror_muted(
     crate::audio_mirror::set_mirror_muted(app_key, mirror_device_id, muted);
     if let Some(hex) = route_guid.filter(|s| !s.is_empty()) {
         let states = crate::audio_mirror::media_mirror_states(app_key);
-        let _ = write_media_route_file(hex, primary_device_id, &states);
+        let _ = write_media_route_file(hex, primary_device_id, None, &states);
     }
 }
 
@@ -1147,7 +1230,22 @@ mod tests {
     #[ignore = "reads the sound sessions of the PC it runs on; run by hand"]
     fn what_this_pc_plays() {
         let m = mixer();
-        println!("devices in the mixer: {}, default among them: {}, programs: {}", m.len(), m.iter().any(|d| d.default), m.iter().map(|d| d.apps.len()).sum::<usize>());
+        assert!(m.is_empty() || m.iter().any(|d| d.default), "non-empty mixer must include a default device");
+    }
+
+    #[test]
+    fn pending_op_preserves_both_volume_and_mute_in_burst() {
+        let mut p = PendingOp::default();
+        p.merge(WriteOp::Volume(0.45));
+        p.merge(WriteOp::Mute(true));
+        assert_eq!(p.volume, Some(0.45));
+        assert_eq!(p.mute, Some(true));
+
+        let mut p2 = PendingOp::default();
+        p2.merge(WriteOp::Mute(true));
+        p2.merge(WriteOp::Volume(0.6));
+        assert_eq!(p2.volume, Some(0.6));
+        assert_eq!(p2.mute, Some(false), "raising volume above 0 unmutes cleanly");
     }
 
     fn at(percent: i32) -> Level {
