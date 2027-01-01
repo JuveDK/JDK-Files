@@ -13,3 +13,9 @@
 optimizacion_sistema.log
 scripts/__pycache__/
 *.pyc
+# Memoria y reportes internos locales (nunca subir a GitHub)
+docs/LIN_*.lin.md
+LIN_*.lin.md
+PROJECT_MEMORY.md
+AUDITORIA_OFFLINE_NEUTRO.md
+.agents/

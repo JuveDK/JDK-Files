@@ -27,8 +27,8 @@ Todas las funciones funcionales que pueden usar red se controlan individualmente
 ## Datos Locales
 
 Toda la configuración e índices de **JDK-Files** permanecen localmente en tu equipo:
-- Configuración y pines del Dock / Menú Inicio: `%APPDATA%\rustyfiles\` (`settings.toml`, `start-pins.json`, `dock-pins.json`).
-- Complementos instalados e inventario de unidades offline: `%LOCALAPPDATA%\rustyfiles\`.
+- Configuración y pines del Dock / Menú Inicio: `%APPDATA%\rustyfiles\` (`settings.toml`, `start-pins.json`, `dock-pins.json`, `directlook.toml`).
+- Complementos instalados, historial de pestañas cerradas por grupos (`closed_tabs.json`), historial de carpetas e inventario de unidades offline: `%LOCALAPPDATA%\rustyfiles\`.
 - Lectura de `start2.bin` de Windows 11: **estrictamente de solo lectura** (nunca escribe ni altera archivos del sistema de Windows).
 
 ---

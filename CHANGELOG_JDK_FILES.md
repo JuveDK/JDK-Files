@@ -4,106 +4,97 @@ Registro consolidado de todas las funcionalidades, optimizaciones, endurecimient
 
 ---
 
+## Versión `1.3.1-jdk.6` (2026-12-31)
+
+### Dock: Anclado Universal a Inicio y Reordenamiento Total por Arrastre (`0acb5c5`)
+- **Anclar / Desanclar a Inicio siempre disponible desde el Dock** (`rf-win/src/apps.rs`, `rf-win/src/dock/startpins.rs`, `rf-app/src/dock/start.rs`):
+  - Eliminada la restricción que ocultaba la opción cuando el Menú Inicio aún no se había abierto o cuando la app era portable (`.exe`) o un acceso directo propio (`.lnk`) fuera de `shell:AppsFolder`.
+  - Soporte directo de archivos `.lnk`/`.exe` en `apps::is_direct_file`, `parsing_of`, `direct_way_of` y resolución automática en `StartView::ensure_custom_pin_apps` con icono y lanzamiento nativos.
+- **Reordenamiento completo de apps en ambas islas del Dock** (`rf-win/src/dock/ownpins.rs`, `rf-app/src/dock/{own_pins.rs, left.rs, middle.rs, reorder.rs}`):
+  - **Isla izquierda:** añadido reordenamiento interno completo arrastrando cualquier app antes o después de otra con línea visual de inserción, actualización optimista sin parpadeo y persistencia in-place sin asignaciones (`apply_left_order`).
+  - **Isla central:** lupa congelada durante el arrastre para slots inmóviles bajo `dock_magnify = "full"`, margen vertical ampliado (`OUTSIDE = 96`), sincronización continua con el cursor, confirmación segura al soltar y comparación de estabilidad por clave de identidad (`item_identity_key`).
+  - **Entre islas:** soltar una app de la isla izquierda en la central o viceversa la inserta en la posición exacta bajo el cursor (`pin_left_app_at`, `pin_middle_app_at`).
+
+### Pestañas: Reapertura por Grupos e Historial Persistente (`63bd520`)
+- **Modelo e historial persistente por grupos** (`rf-core/src/closed_tabs.rs`, `rf-app/src/closed_tabs.rs`, `workspace.rs`, `command_palette.rs`, `fluent_menu.rs`):
+  - `Ctrl+Shift+T` reabre 1 pestaña si cerraste una individual (conservando panel dual y nombre personalizado), o **el grupo completo en orden original** si cerraste varias a la vez (*Cerrar otras*, *Cerrar izquierda/derecha*, *Cerrar todas*, *Cerrar duplicadas*, *reemplazar sesión* o *cerrar una ventana secundaria*).
+  - Botón `↺` en la barra de título y en pestañas verticales que abre un desplegable en lista (independiente del HUD Radial) con grupos expandibles, tiempo relativo y opción de reabrir todo el grupo o una pestaña individual; clic medio en `↺` reabre inmediatamente el último cierre.
+  - Persistido entre ventanas y reinicios en `%LOCALAPPDATA%\rustyfiles\closed_tabs.json` (máx. 25 entradas) e integrado en menú contextual de pestañas, acciones de pestaña y paleta `Ctrl+Shift+A`.
+
+---
+
+## Versión `1.3.1-jdk.5` (2026-12-30)
+
+### Motor de Audio Multi-Periférico de Ultra-Baja Latencia y Mezclador Independiente (`c6b18b1` → `5d9460d`)
+- **DSP de estudio AVX2/FMA + Ring Buffer Lock-Free (`rf-core/src/audio_dsp.rs`)**:
+  - Escalado AVX2 (`scale_f32_into`, `scale_f32_in_place`), buffer SPSC estéreo alineado a `64 B` (`stereo_ring`), remuestreador `AsrcResampler` cúbico Hermite de 4 puntos con **AVX2 + FMA** (`hermite4_pack4_avx2_fma`), controlador PI de doble banda (`±2000 ppm` / `±8000 ppm`) y rampas anti-click de `4 ms`.
+- **Sincronización imperceptible entre periféricos (`rf-win/src/audio_mirror.rs`, `rf-player/src/{audio_out.rs, player.rs}`)**:
+  - `IAudioClient3::InitializeSharedAudioStream` en periodo mínimo del dispositivo (`~2.67–5.33 ms` en HD Audio), prioridad **MMCSS `"Pro Audio"`**, arranque sincronizado captura/render (`render_ready`), techo de espera `2 ms` en Process Loopback, objetivo ASRC `11 ms` (`~6 ms` retardo real) y phase-lock en vivo (`~0–2 ms`) en `rf-player`.
+- **Control independiente por periférico y cero duplicados (`dock/{control_centre.rs, cc_model.rs}`, `rf-win/src/appvolume.rs`)**:
+  - Cada app con 2+ periféricos activos despliega sliders independientes `[icono + periférico + silencio + volumen + %]` por salida.
+  - Eliminadas las sesiones duplicadas de `rustyfiles` mediante `MIRROR_DISPLAY_TAG`, `SetGroupingParam` explícito y filtrado de sesiones espejo/sin nombre del propio PID.
+
+### Barra de Direcciones y Notificaciones Inteligentes (`106ffc4`, `56b0f93`)
+- **Barra de direcciones estilo Windows (`workspace.rs`, `text_menu.rs`, `fluent_menu.rs`, `radial_menu.rs`)**:
+  - Clic derecho en la barra de direcciones o breadcrumb auto-selecciona toda la ruta y conserva la selección intacta bajo el HUD Radial para copiar/cortar/pegar directamente; protección de `500 ms` contra colapso por doble clic.
+- **Notificaciones con COM `ToastActivator` y targeting multi-ventana (`rf-win/src/toasts/activate.rs`)**:
+  - Clic en un globo redirige a la ventana/proyecto exacto dentro de apps multi-ventana (p. ej. proyectos simultáneos en Antigravity o editores).
+
+---
+
+## Versión `1.3.1-jdk.4` (2026-12-28 — 2026-12-29)
+
+### Aura de Contorno en Dock, Mezclador Multi-Periférico Inicial y Menú Inicio Instantáneo (`a692d4f` → `85f3a36`)
+- **Aura adaptable por silueta (`dock/icon_aura.rs`, `dock/middle.rs`, `dock/left.rs`, `dock_page.rs`)**:
+  - Aura de color opuesto al fondo real siguiendo la silueta exacta de cada icono de la barra de tareas, configurable en Ajustes, con `SetWindowRgn` y padding expandido para evitar recortes cuadrados durante la magnificación.
+- **Mezclador por columnas y toggles 1-clic (`dock/control_centre.rs`, `rf-win/src/appvolume.rs`)**:
+  - Crecimiento hacia arriba para listar todas las apps, columnas por periférico, soporte multi-PID, deduplicación de sesiones fantasma y tooltip de `1 s` con el nombre de cada app en el Dock.
+- **Menú Inicio instantáneo (`dock/start.rs`)**:
+  - Pre-calentamiento en segundo plano, decodificación de iconos en lote, recomendaciones sin parpadeo y despliegue más ágil.
+- **HUD Radial clic medio (`radial_trigger.rs`, `radial_menu.rs`, `middle.rs`)**:
+  - Disparador de clic medio limitado exclusivamente al escritorio para no interferir con acciones propias de apps, y corrección de búsqueda de iconos de la barra de tareas.
+
+---
+
 ## Versión `1.3.1-jdk.3` (2026-12-27)
 
-### Visores Multimedia, Notificaciones, HUD Radial y Limpieza
+### Visores Multimedia, Notificaciones, HUD Radial y Limpieza (`2cad035` → `a1023ac`)
 - **Visores multimedia multi-instancia e integración con barra de tareas y panel derecho** (`look/mod.rs`, `look/window.rs`, `preview.rs`, `workspace.rs`, `ctx_menu.rs`, `rf-win/src/window.rs`):
-  - Abrir múltiples imágenes/audios/videos desde la vista previa del menú contextual crea ventanas independientes en cascada sin cerrar ni colgar la reproducción activa ni causar `RefCell already borrowed`.
-  - Minimizar visores los envía limpiamente a la barra de tareas/Dock (`WS_EX_APPWINDOW`) y muestra la tarjeta **Visores (N)** en el panel lateral derecho (sin solapamiento de texto) con restauración/cierre en 1 clic.
-  - Doble clic instantáneo con `open_packaged_alone = true` por defecto (sin pantalla blanca en Fotos).
+  - Múltiples ventanas independientes en cascada para imágenes/audios/videos sin colgar la reproducción activa ni provocar `RefCell already borrowed`.
+  - Minimización a barra de tareas/Dock (`WS_EX_APPWINDOW`), tarjeta **Visores abiertos (N)** sin solapamiento en el panel derecho y doble clic instantáneo (`open_packaged_alone = true`).
 - **Notificaciones sin duplicados de Windows y popup limpio** (`rf-win/src/toasts/mute.rs`, `notif_banner.rs`, `notif_view.rs`):
-  - Silencio estricto mediante `Microsoft.QuietHoursProfile.AlarmsOnly` serializado + guardián WNF anti-drift (`NtQueryWnfStateData`, ~2 µs) + botón *No molestar* aislado para JDK-Files.
-  - Retirado el botón «Limpiar grupo» del popup flotante (conservado exclusivamente en el historial de notificaciones).
-- **HUD Radial (colores y animaciones reparadas)** (`radial_settings_ui.rs`, `radial_menu.rs`, `dock/control.rs`):
-  - Paleta de **Color del fondo del HUD** renovada con 11 colores visibles y marca `✓`.
-  - Bucle de animación de apertura/cierre inverso corregido en GPUI con `window.on_next_frame` + `cx.notify()`, `strip_square_frame` movido fuera de `cx.defer`, y sincronización en vivo de todos los ajustes `radial_*` y `dock_minimize_flight` hacia el Dock.
-- **Retiro temporal del efecto de fractura de vidrio** (`shatter.rs` y `shatter_mesh.rs` eliminados):
-  - Eliminados el overlay y ajustes de fractura de vidrio por inestabilidad visual; se conserva únicamente el temporizador del sistema de `1 ms` (`timeBeginPeriod(1)`) y el detector de juegos en pantalla completa en `crates/rf-win/src/dock/game_timer.rs` para mantener la fluidez en juegos (p. ej. Dota 2) sin ahorro profundo de CPU/GPU.
+  - Silencio estricto `AlarmsOnly` + guardián WNF anti-drift (`~2 µs`) + botón *No molestar* aislado; retirado el botón «Limpiar» de los popups (solo en historial).
+- **HUD Radial reparado** (`radial_settings_ui.rs`, `radial_menu.rs`, `dock/control.rs`):
+  - 11 colores visibles en selector de fondo del HUD, bucle de animación GPUI reparado (`on_next_frame` + `cx.notify`) y sincronización en vivo con el Dock.
+- **Retiro del efecto de fractura de vidrio** (`shatter.rs` y `shatter_mesh.rs` eliminados):
+  - Se conserva únicamente `game_timer.rs` (`timeBeginPeriod(1)` + detector de juegos en pantalla completa) para mantener el rendimiento en juegos (p. ej. Dota 2) sin ahorro profundo de CPU/GPU.
 
 ---
 
 ## Versión `1.3.1-jdk.2` (2026-12-27)
 
-### Switches Granulares de Privacidad y Accesos a Internet
-- **Nuevo módulo de política de red atómica (`crates/rf-win/src/net_policy.rs`)**:
-  - 6 compuertas lock-free (`AtomicBool`) sincronizadas automáticamente entre el proceso principal y el proceso del Dock (`Settings::apply_side_effects` + `dock::control::Keys::net_policy`), sin necesidad de reiniciar la aplicación.
-- **Panel *Privacidad y accesos a internet* en Configuración → Acerca de (`settings_view.rs`, `settings.rs`, `settings_reset.rs`)**:
-  - **Complementos (*Add-ons*)** (`net_allow_addons`, por defecto **ON**): controla catálogo, descargas verificadas por SHA-256 y apertura de enlaces de código fuente (`rf_win::shell::open_addon_url`).
-  - **Clima en el Dock (Open-Meteo)** (`net_allow_weather`, por defecto **OFF**): restaura WinHTTP RAII en `weather.rs` y la tarjeta de ubicación en `dock/weather_card.rs` solo cuando está activo.
-  - **Calendarios remotos (`webcal://` / `.ics`)** (`net_allow_calendars`, por defecto **OFF**): conserva caché `.ics` local y habilita descarga periódica (`cal_feed.rs`, `weather::http_get_calendar`) únicamente con el switch activo.
-  - **Tienda remota de temas (`themes.json`)** (`net_allow_themes_market`, por defecto **OFF**): interruptor en *Acerca de* y tarjeta 1-clic en *Complementos* (`themes_market.rs`, `addons_page.rs`).
-  - **Ferry (LAN mDNS / QUIC)** (`net_allow_ferry`, por defecto **OFF**): compuerta atómica en `rf-nearby/src/lib.rs` y tarjeta 1-clic en `ferry.rs`.
-  - **Enlaces externos y búsqueda web** (`net_allow_external_links`, por defecto **OFF**): controla `shell.rs`, `quick_search.rs` (incluyendo fila de búsqueda web) y `rtl_markdown.rs`.
-- **Auto-actualizaciones y telemetría**: permanecen **deshabilitadas permanentemente** (`installer.rs`, `package.rs`, `bench_view.rs`) para impedir que releases upstream sobrescriban JDK-Files.
-- **Verificación**: `asmlint_scan` en hunks modificados (`E=0, S=0, W=0`), `rf-win` (`net_policy` + `weather`: `31/31` OK), `rf-nearby` OK y despliegue atómico en vivo.
+### Switches Granulares de Privacidad y Accesos a Internet (`86364f0`)
+- **Política de red atómica (`crates/rf-win/src/net_policy.rs`)** con 6 switches individuales en **Configuración → Acerca de**: `net_allow_addons` (ON), `net_allow_weather` (OFF), `net_allow_calendars` (OFF), `net_allow_themes_market` (OFF), `net_allow_ferry` (OFF) y `net_allow_external_links` (OFF), sincronizados en vivo con el Dock. Auto-actualizaciones y telemetría permanecen eliminadas permanentemente.
 
 ---
 
 ## Versión `1.3.1-jdk.1` (2026-12-26)
 
-### Privacidad y Endurecimiento de Red (Solo Complementos con Internet)
-- **Eliminación completa de código de red/telemetría no deseado** (auditado con `app-network-auditor`: **0 telemetrías**):
-  - `crates/rf-win/src/weather.rs`: eliminado el cliente WinHTTP (`_http_get_limited_disabled`) y las conexiones a Open-Meteo.
-  - `crates/rf-app/src/dock/cal_feed.rs`: eliminado el hilo de sondeo remoto de calendarios cada 30 min (`rf-calendar-feed`).
-  - `crates/rf-app/src/installer.rs` y `settings_view.rs`: eliminadas las consultas a GitHub Releases (`api.github.com`), Velopack auto-update, Microsoft Store, tarjetas de actualización, enlaces de donaciones (`buymeacoffee`) y redes externas.
-  - `crates/rf-app/src/themes_market.rs`: bloqueadas las descargas remotas de `themes.json`.
-  - `crates/rf-app/src/bench_view.rs`, `quick_search.rs`, `ferry.rs`, `rf-nearby/src/lib.rs`, `rf-win/src/shell.rs` y `vendor/rf-gpui`: neutralizados reportes `/api/r`, búsquedas web, mDNS/QUIC y apertura externa de enlaces no autorizados.
-- **Única excepción conservada — Complementos (*Add-ons*)**:
-  - `crates/rf-app/src/addons.rs` y `addons_page.rs` conservan acceso a internet bajo demanda para listar, descargar (con verificación SHA-256) y abrir el repositorio fuente de cada complemento al hacer clic.
+### Fundación JDK-Files (`41ecadf`, `792ce31`)
+- Endurecimiento de privacidad (0 telemetrías verificadas, solo complementos con internet por defecto).
+- Decodificador read-only de `start2.bin` de Windows 11 (CNG AES-256-CBC + MT19937) con importación completa de apps y grupos + densidad y columnas configurables.
+- Piscina simultánea de hasta 5 notificaciones perimetrales con tamaño variable y sonido WAV garantizado.
+- HUD contextual radial (hasta 36 acciones + abanico en esquinas) y menú clásico unificado con scroll (`440 px`).
+- Motor autónomo de papelera en silicio NTFS (`bin_silicon.rs`: AVX2 ASM + NT API → listado 2.03×, reciclado 1.25×).
+- Suite offline (`bg_remove.rs`, `lan_share.rs` + QR, `offline_drives.rs`, `quick_editor.rs` F4), Dock atómico `BeginDeferWindowPos`, panel lateral 1:1, recorte `…` medido por GPUI, tamaños automáticos de carpeta, compilación GNU pura sin MSVC (`vendor/rf-gpui`) y traducción completa al español.
 
-### Menú Inicio de Windows 11 (`start2.bin`), Grupos y Densidad Configurable
-- **Decodificador nativo read-only de `start2.bin`** (`crates/rf-win/src/dock/win_start_import.rs`):
-  - Descifra el archivo de pines reales de Windows 11 con MT19937 + Win32 CNG (`BCryptDecrypt` AES-256-CBC) sin crates criptográficos adicionales.
-  - Importa **todos los accesos fijados y todos los grupos/carpetas** (47/47 coincidencias exactas en pruebas reales, 10 grupos completos), eliminando el antiguo tope `SEED_MAX = 24` que solo leía la barra de tareas.
-  - Asigna nombres distintos (`Carpeta`, `Carpeta 2`, …) a carpetas sin nombre de Windows 11 para impedir que se fusionen entre sí, conservando además los accesos propios agregados en JDK-Files.
-- **Densidad y columnas configurables** (`startpage.rs`, `settings.rs`, `settings_reset.rs`, `dock_page.rs`, `start_home.rs`, `control.rs`):
-  - `dock_start_pin_layout`: `Automático (según Windows Start_Layout)`, `Más anclajes (4+ filas)`, `Equilibrado (3 filas)`, `Más recomendaciones (2 filas)` y `Máximo de anclajes (hasta 8 filas)`.
-  - `dock_start_cols`: `Automático (según tamaño)` o fijo de `6` a `10` columnas.
-  - Botón **Importar desde Windows** en **Configuración → Dock → Isla izquierda** con recarga automática entre procesos vía seguimiento de `mtime` en `start-pins.json`.
-  - Escalado proporcional en los 6 niveles de tamaño (`70 %`–`145 %`).
+---
 
-### Notificaciones Flotantes Simultáneas y Perimetrales
-- **Piscina multi-banner inmediata** (`crates/rf-app/src/dock/notif_banner.rs`, `crates/rf-win/src/dock/banner_snap.rs`):
-  - Eliminada la espera por expiración de la notificación anterior: las nuevas notificaciones aparecen al instante hasta un máximo de **5 visibles simultáneas** (tope de cobertura del `24 %` de la pantalla).
-  - En bordes izquierdo/derecho se apilan inmediatamente debajo de la anterior (o hacia arriba en esquina inferior); en bordes superior/inferior se distribuyen horizontalmente y rodean el perímetro por los lados sin invadir el centro.
-  - Corregida condición de carrera en `release_slots` al reutilizar ranuras sincrónicamente.
-- **Tamaño variable y sonido garantizado**:
-  - Dimensionamiento dinámico (`368–460 px` × `108–480 px`) que acomoda títulos en mayúsculas, emojis, texto largo y botones de acción XML sin recortes.
-  - Reproducción directa del sonido WAV de notificaciones configurado en el registro de Windows (`PlaySoundW`) incluso bajo *Asistente de concentración* (`PriorityOnly`).
-  - Arrastre magnético libre (`Alt + clic izquierdo`), limpieza de grupos completos y panel de historial duplicado en altura (`380–1200 px`).
-
-### Menú Contextual HUD Radial y Menú Clásico Unificado
-- **HUD Radial personalizable** (`crates/rf-core/src/radial.rs`, `crates/rf-app/src/radial_menu.rs`, `radial_settings_ui.rs`, `crates/rf-win/src/dock/radial_trigger.rs`):
-  - Hasta 36 iconos en anillos concéntricos + **modo abanico automático** cerca de bordes/esquinas.
-  - Eliminado el marco cuadrado exterior del HUD circular.
-  - Control completo desde **Configuración → Menú contextual**: 4 fondos, 4 animaciones bidireccionales apertura/cierre (`ring_lock`, `zoom`, `cascade`, `off`), velocidad, escala, tamaño/cantidad de iconos, paletas, 5 estilos de iconos (incluyendo iconos 3D nativos de Windows Shell), visibilidad por acción y vista previa **Probar HUD**.
-- **Menú rectangular clásico unificado** (`crates/rf-app/src/ctx_menu.rs`, `fluent_menu.rs`):
-  - Eliminado *"Mostrar más opciones"*: menú único de altura fija (`440 px`) con scroll de rueda y flechas `▲` / `▼`.
-
-### Motor Autónomo de Papelera en Silicio (`bin_silicon.rs`)
-- Operaciones autónomas sobre volúmenes NTFS fijos sin `explorer.exe` (`RecycleDelete`, `RestoreFromBin`, `DeleteFromBin`).
-- Kernels `AVX2` en ensamblador inline (`sum_u64_fast`, `is_ascii_utf16_fast`) verificados con `asmlint` (`0` errores), enumeración por lotes `NtQueryDirectoryFile` (`64 KB`) y borrado POSIX `NtSetInformationFile`.
-- Mejora medida A/B (`N = 1,000`): listado **2.03×** más rápido (`27.19 ms`) y reciclado **1.25×** más rápido (`495.04 ms`).
-
-### Herramientas Offline, Interfaz y Rendimiento
-- **Nuevas utilidades 100 % offline**:
-  - Removedor de fondo de imágenes (`bg_remove.rs`), compartir archivos en LAN con QR ISO 18004 puro (`lan_share.rs`, `lan_share_ui.rs`), inventario buscable de discos desconectados (`offline_drives.rs`) y editor rápido de texto/código con `F4` (`quick_editor.rs`).
-- **Fluidez y pulido de UI**:
-  - Animación de vidrio quebrado acelerada (`240 ms`), fisuras refinadas y restringida únicamente al cierre de ventanas (`shatter.rs`, `shatter_mesh.rs`).
-  - Movimiento atómico del Dock con `BeginDeferWindowPos` / `EndDeferWindowPos` (`island::place_batch`) y curvas suaves (`280 ms` / `220 ms`).
-  - Alineación vertical exacta 1:1 entre el panel lateral contraído (rail) y expandido (`workspace.rs`), con botón rápido junto a *Inicio*.
-  - Recorte inteligente en el centro (`…`) calculado con el ancho real de la columna *Nombre* y fuentes reales GPUI (`format.rs`, `folder_view.rs`).
-  - Cálculo automático configurable de tamaño de carpetas (`Limit1s`, `LowImpact`, `FullSpeed`) sin congelar el sistema (`foldersize.rs`).
-  - Configuración abierta en pestaña nueva (en lugar de reemplazar la carpeta activa), skin transparente estilo Arke, previsualización real de tipografías, soporte de botones `.bat`/`.exe` y traducción completa al español.
-- **Compilación GNU pura (sin MSVC)**:
-  - Fork parcheado `vendor/rf-gpui/` incluido en el repositorio (reemplazo de `std::mem::DropGuard` para `rustc 1.99.1` y consolidación de recursos PE/manifiesto en `crates/rf-app/build.rs`).
-  - Despliegue atómico con `deploy_bin.ps1` y metadatos PE actualizados a **JDK-Files (basado en RustyFiles)** en `crates/rf-app/rustyfiles.rc`.
-
-### Verificación
-- **Auditoría estática y dinámica de red**: `app-network-auditor` → `0` telemetrías.
-- **Auditoría quirúrgica (`asmlint`)**: `E=0, S=0` en los módulos implementados (incluyendo kernels AVX2 de `bin_silicon.rs`).
-- **Pruebas unitarias verificadas**:
-  - `rf-win::dock::banner_snap`: `10/10` OK.
-  - `rf-win::dock::{win_start_import, startpins, startpage, startdrag}`: `93/93` OK (incluyendo decodificación en vivo de `start2.bin`).
-  - `rf-win::bin_silicon` + `fastrecycle` + `engine_guard`: `21/21` OK.
-  - `rf-win::foldersize`: `20/20` OK; `rf-core::{format, radial}`: `8/8` OK.
+## Verificación Acumulada (`0acb5c5`)
+- **Auditoría estática de código y ensamblador**: `0` errores, `0` advertencias de seguridad y `0` problemas de rendimiento en todos los módulos modificados.
+- **Auditoría de red**: `0` telemetrías.
+- **Pruebas unitarias clave verificadas**:
+  - `rf-core::audio_dsp`: `6/6` OK · `rf-core::closed_tabs`: `5/5` OK · `rf-core::{format, radial}`: `8/8` OK.
+  - `rf-win::audio_mirror`: `1/1` OK (Process Loopback real en Windows 11).
+  - `rf-win::dock::{startpins, ownpins, win_start_import, startpage, startdrag, banner_snap}`: todos OK.
+  - `rf-win::{bin_silicon, fastrecycle, engine_guard, foldersize, net_policy, weather}`: todos OK.
