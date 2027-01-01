@@ -149,6 +149,45 @@ pub fn pin_left_app(app: DockApp, cx: &mut App) {
     .detach();
 }
 
+/// An app of the middle island was dragged onto a specific position `at` in the left island.
+pub fn pin_left_app_at(app: DockApp, at: usize, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let done = cx.background_executor().spawn(async move { apply_with(|f| f.pin_left_app_at(&app, at, |p| p.exists())) }).await;
+        left_done(done, cx);
+    })
+    .detach();
+}
+
+/// Reorders a launcher inside the left island (`from` -> `to`, visible indices).
+pub fn reorder_left(from: usize, to: usize, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let done = cx.background_executor().spawn(async move { apply_with(|f| f.apply_left_order(from, to, |p| p.exists())) }).await;
+        match done {
+            Ok(Changed::Written) => log::info!("dock: reordered left island launchers ({from} -> {to})"),
+            Ok(Changed::Same) => {}
+            Err(e) => log::warn!("dock: cannot reorder left island launchers: {e:?}"),
+        }
+        cx.update(reload_islands);
+    })
+    .detach();
+}
+
+/// A launcher of the left island was dragged onto the middle island at pinned slot `at`.
+pub fn unpin_left_to_middle_at(app: DockApp, at: usize, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let done = cx.background_executor().spawn(async move { apply_with(|f| f.pin_middle_app_at(&app, at, |p| p.exists())) }).await;
+        match done {
+            Ok(Changed::Written) => {
+                log::info!("dock: moved left island launcher to middle island slot {at}");
+                let _ = cx.update(reload_islands);
+            }
+            Ok(Changed::Same) => log::info!("dock: the launcher let go over the middle island is not one of the left island's own"),
+            Err(e) => log::warn!("dock: cannot move the launcher to the middle island: {e:?}"),
+        }
+    })
+    .detach();
+}
+
 /// A launcher of the left island was dragged onto the middle island: it is a pin there again (at the end). On a worker thread.
 pub fn unpin_left_to_middle(app: DockApp, cx: &mut App) {
     cx.spawn(async move |cx| {

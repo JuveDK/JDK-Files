@@ -30,13 +30,16 @@ impl App {
 
 /// What the shell takes for the entry of id `id` (see [`App::parsing`]): also where its icon is drawn from.
 pub fn parsing_of(id: &str) -> String {
-    if is_link_file(id) { id.to_string() } else { format!("{APPS_FOLDER}\\{id}") }
+    if is_direct_file(id) { id.to_string() } else { format!("{APPS_FOLDER}\\{id}") }
 }
 
-/// Whether an entry's id is a shortcut file of the Start menu (an entry the AppsFolder does not list yet), not an AppsFolder id.
-fn is_link_file(id: &str) -> bool {
+/// Whether an entry's id is an absolute shortcut (`.lnk`) or executable (`.exe`) file on disk
+/// rather than a `shell:AppsFolder` id.
+pub fn is_direct_file(id: &str) -> bool {
     let p = Path::new(id);
-    p.is_absolute() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+    p.is_absolute()
+        && p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("exe"))
 }
 
 /// The Start menu's shortcuts (`(name, file)`) under `roots`, three folders deep.
@@ -348,6 +351,14 @@ pub fn direct_way(id: &str, target: Option<std::path::PathBuf>, args: Option<Str
 /// The decision for an entry, from what the shell says about it (shell thread).
 #[doc(hidden)]
 pub fn direct_way_of(app: &App) -> Direct {
+    if is_direct_file(&app.id) {
+        let p = std::path::PathBuf::from(&app.id);
+        return if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+            Direct::Shortcut(p)
+        } else {
+            Direct::File { path: p, args: String::new() }
+        };
+    }
     let parsing = app.parsing();
     let target = crate::dock::startapps::target_of(&parsing);
     let args = crate::apps_direct::arguments_of(&parsing);

@@ -61,11 +61,54 @@ pub struct LeftIsland {
 
 /// A pressed launcher. `moving`: the pointer has left the place of the press, so it is a drag and no longer a click.
 struct Carry {
+    from_ix: usize,
     app: rf_win::dock::DockApp,
     picture: Option<std::sync::Arc<RenderImage>>,
     from: (i32, i32),
     moving: bool,
     ghost: Option<rf_win::dock::ghost::Ghost>,
+    /// Insertion gap `0..=pins_n` when hovering over this left island to reorder launchers.
+    hover_slot: Option<usize>,
+}
+
+/// Converts a visual insertion gap (`0..=len`, before slot `insert_slot`) into the final target
+/// index (`0..len`) after moving item `from`.
+fn insert_slot_to_target(from: usize, insert_slot: usize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let clamped = insert_slot.min(len);
+    if clamped > from {
+        clamped.saturating_sub(1).min(len - 1)
+    } else {
+        clamped.min(len - 1)
+    }
+}
+
+/// Computes the insertion slot (`0..=pins_n`) along a row of launcher boxes for local coordinate `pos`.
+fn insert_slot_from_boxes(boxes: &[[f32; 4]], pos: f32) -> usize {
+    for (i, b) in boxes.iter().enumerate() {
+        if pos < b[0] + b[2] * 0.5 {
+            return i;
+        }
+    }
+    boxes.len()
+}
+
+/// Insertion slot (`0..=pins_n`) in whichever left island currently sits under screen point `at` (device px).
+pub(super) fn drop_slot_at_screen(at: Option<(i32, i32)>, cx: &App) -> Option<usize> {
+    let at = at?;
+    for (mon, _) in super::host::dock_monitors(cx) {
+        let Some((_, hwnd)) = super::host::island_window_on(mon, Kind::Left, cx) else { continue };
+        let Some(glass) = super::host::visible_glass_rect_on(mon, Kind::Left, cx) else { continue };
+        if !rf_win::dock::startdrag::dropped_on_island(Some(at), Some(glass)) || rf_win::window::other_window_at_cursor(hwnd) {
+            continue;
+        }
+        if let Some(left) = super::host::left_island_on(mon, cx) {
+            return Some(left.read(cx).insert_slot_at_screen(at, cx));
+        }
+    }
+    None
 }
 
 /// How far the pointer has to move from the press before a launcher is in the hand (screen px, each way).
@@ -161,18 +204,39 @@ impl LeftIsland {
         plan::left_width_lines(temp.as_deref(), self.condition_text())
     }
 
-    /// The left button went down on a launcher. Nothing shows yet: it is a click until the pointer moves away. From here the pointer
-    /// and the button are looked at every 16 ms (a frame; the dock's windows hold no keyboard, and the release may come anywhere on
-    /// the screen): once the pointer has moved the launcher is in the hand, its picture follows the pointer
-    /// (`rf_win::dock::ghost`), the middle island lights up under it, and letting go over that island makes the app a pin there
-    /// again. Escape, or letting go anywhere else, puts it back. Not with "Lock the icons" on.
-    fn launcher_pressed(&mut self, app: rf_win::dock::DockApp, picture: Option<std::sync::Arc<RenderImage>>, cx: &mut Context<Self>) {
+    /// Insertion slot (`0..=self.pins_n`) for screen coordinates `at` (device px) on this left island.
+    pub(super) fn insert_slot_at_screen(&self, at: (i32, i32), cx: &App) -> usize {
+        if self.pins_n == 0 {
+            return 0;
+        }
+        let Some(glass) = super::host::visible_glass_rect_on(self.mon, Kind::Left, cx) else {
+            return self.pins_n;
+        };
+        let unit = (super::host::env_on(self.mon, cx).scale * super::host::side_size_on(self.mon, cx)).max(0.1);
+        let vertical = super::host::vertical(cx);
+        if vertical {
+            let local = (at.1 as f32 - glass.top as f32) / unit;
+            let start = self.wanted_length(cx) - plan::SIDE_PAD - pins_extra(self.pins_n) + PIN_START_GAP;
+            let boxes: Vec<[f32; 4]> = (0..self.pins_n)
+                .map(|i| [start + i as f32 * (PIN + PIN_GAP), 0.0, PIN, PIN])
+                .collect();
+            insert_slot_from_boxes(&boxes, local)
+        } else {
+            let local = (at.0 as f32 - glass.left as f32) / unit;
+            insert_slot_from_boxes(&self.pin_boxes(), local)
+        }
+    }
+
+    /// The left button went down on launcher `from_ix`. Once the pointer moves away, dragging within
+    /// the left island reorders the launcher before/after any sibling launcher, while dragging onto
+    /// the middle island moves it there at the hovered position.
+    fn launcher_pressed(&mut self, from_ix: usize, app: rf_win::dock::DockApp, picture: Option<std::sync::Arc<RenderImage>>, cx: &mut Context<Self>) {
         self.swallow_click = false;
         if cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_lock_icons) {
             return;
         }
         let Some(from) = rf_win::dock::panel::cursor() else { return };
-        self.carry = Some(Carry { app, picture, from, moving: false, ghost: None });
+        self.carry = Some(Carry { from_ix, app, picture, from, moving: false, ghost: None, hover_slot: None });
         self.carry_watch = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(16)).await;
@@ -188,21 +252,23 @@ impl LeftIsland {
         let Some(c) = self.carry.as_mut() else { return false };
         let at = rf_win::dock::panel::cursor();
         if rf_win::dock::dragkeys::escape_down() {
-            self.end_carry(false, cx);
+            self.end_carry(None, cx);
             return false;
         }
         if !rf_win::dock::panel::any_button_down() {
-            let drop = c.moving && island_at_screen(Kind::Middle, at, cx);
-            self.end_carry(drop, cx);
+            let drop_at = c.moving.then_some(at).flatten();
+            self.end_carry(drop_at, cx);
             return false;
         }
         let Some(at) = at else { return true };
+        let mut needs_redraw = false;
         if !c.moving {
             if !carry_begins(c.from, at) {
                 return true;
             }
             c.moving = true;
             self.swallow_click = true;
+            needs_redraw = true;
             c.ghost = c.picture.as_ref().and_then(|img| {
                 let size = img.size(0);
                 img.as_bytes(0).and_then(|px| rf_win::dock::ghost::Ghost::show(px, size.width.0 as u32, size.height.0 as u32, at))
@@ -210,19 +276,52 @@ impl LeftIsland {
         } else if let Some(g) = &c.ghost {
             g.move_to(at);
         }
+        let over_left = island_at_screen(Kind::Left, Some(at), cx);
+        let over_middle = island_at_screen(Kind::Middle, Some(at), cx);
+        let new_hover = if over_left && self.pins_n > 1 {
+            Some(self.insert_slot_at_screen(at, cx))
+        } else {
+            None
+        };
+        if let Some(c) = self.carry.as_mut()
+            && c.hover_slot != new_hover
+        {
+            c.hover_slot = new_hover;
+            needs_redraw = true;
+        }
+        if needs_redraw {
+            cx.notify();
+        }
         // the middle island is where it can go: outlined from the first step, lit when the pointer is over it
-        super::drop_hint::show(super::drop_hint::hint(true, island_at_screen(Kind::Middle, Some(at), cx)), super::drop_hint::Hint::Off, cx);
+        super::drop_hint::show(super::drop_hint::hint(true, over_middle), super::drop_hint::Hint::Off, cx);
         true
     }
 
-    /// The launcher is let go: over the middle island (`drop`) it becomes a pin there again; anywhere else nothing changes.
-    fn end_carry(&mut self, drop: bool, cx: &mut Context<Self>) {
+    /// Ends the launcher drag: reorders within the left island if released over it, or moves to the
+    /// hovered slot in the middle island if released over that island.
+    fn end_carry(&mut self, drop_at: Option<(i32, i32)>, cx: &mut Context<Self>) {
         let Some(c) = self.carry.take() else { return };
         if c.moving {
             super::drop_hint::clear(cx);
+            cx.notify();
         }
-        if drop {
-            super::own_pins::unpin_left_to_middle(c.app, cx);
+        let Some(at) = drop_at else { return };
+        if island_at_screen(Kind::Middle, Some(at), cx) {
+            match super::middle::drop_slot_at_screen(Some(at), cx) {
+                Some(slot) => super::own_pins::unpin_left_to_middle_at(c.app, slot, cx),
+                None => super::own_pins::unpin_left_to_middle(c.app, cx),
+            }
+            return;
+        }
+        if island_at_screen(Kind::Left, Some(at), cx) && self.pins_n > 1 {
+            let insert_slot = self.insert_slot_at_screen(at, cx);
+            let target = insert_slot_to_target(c.from_ix, insert_slot, self.pins_n);
+            if target != c.from_ix {
+                if let Some(mid) = super::host::middle_island_on(self.mon, cx) {
+                    mid.update(cx, |m, cx| m.reorder_left_local(c.from_ix, target, cx));
+                }
+                super::own_pins::reorder_left(c.from_ix, target, cx);
+            }
         }
     }
 
@@ -804,8 +903,14 @@ impl Render for LeftIsland {
                 // (the Start panel's field stops before the launchers, so they keep their place and take clicks while it is open:
                 // only the weather fades into the room the field takes)
                 let mut row = h_flex().when(!vertical, |d| d.ml(px(PIN_START_GAP * k))).when(vertical, |d| d.flex_col().mt(px(PIN_START_GAP * k))).gap(px(PIN_GAP * k)).items_center();
-                let pin_count = pins.len().max(1) as f32;
+                let pin_total = pins.len();
+                let pin_count = pin_total.max(1) as f32;
+                let drag_state = self.carry.as_ref().filter(|c| c.moving).map(|c| (c.from_ix, c.hover_slot));
+                let insert_color = crate::theme::Palette::for_window(window).accent;
                 for (i, (app, picture)) in pins.into_iter().enumerate() {
+                    let is_dragged = drag_state.is_some_and(|(from_ix, _)| from_ix == i);
+                    let mark_before = drag_state.is_some_and(|(_, slot)| slot == Some(i));
+                    let mark_after = i + 1 == pin_total && drag_state.is_some_and(|(_, slot)| slot == Some(pin_total));
                     let glass = Rc::clone(&self.glass);
                     let tip_glass = Rc::clone(&self.glass);
                     let (for_click, for_menu, menu_pic) = (app.clone(), app.clone(), picture.clone());
@@ -834,8 +939,29 @@ impl Render for LeftIsland {
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover))
                             .active(move |s| s.bg(plate))
+                            .when(is_dragged, |d| d.opacity(0.35))
                             .relative()
                             .child(face)
+                            .when(mark_before, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .when(!vertical, |b| b.left(px(-3. * k)).top(px(4. * k)).bottom(px(4. * k)).w(px(2.5 * k)))
+                                        .when(vertical, |b| b.top(px(-3. * k)).left(px(4. * k)).right(px(4. * k)).h(px(2.5 * k)))
+                                        .rounded_full()
+                                        .bg(insert_color),
+                                )
+                            })
+                            .when(mark_after, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .when(!vertical, |b| b.right(px(-3. * k)).top(px(4. * k)).bottom(px(4. * k)).w(px(2.5 * k)))
+                                        .when(vertical, |b| b.bottom(px(-3. * k)).left(px(4. * k)).right(px(4. * k)).h(px(2.5 * k)))
+                                        .rounded_full()
+                                        .bg(insert_color),
+                                )
+                            })
                             .when(running, |d| {
                                 d.child(
                                     div()
@@ -879,7 +1005,7 @@ impl Render for LeftIsland {
                             })
                             .on_mouse_down(MouseButton::Left, cx.listener(move |me, _: &MouseDownEvent, _, cx| {
                                 super::dock_tip::dismiss(cx);
-                                me.launcher_pressed(for_carry.clone(), carry_pic.clone(), cx);
+                                me.launcher_pressed(i, for_carry.clone(), carry_pic.clone(), cx);
                             }))
                             .on_click(cx.listener(move |me, _, _, cx| {
                                 super::dock_tip::dismiss(cx);
@@ -933,7 +1059,24 @@ impl Render for LeftIsland {
 
 #[cfg(test)]
 mod tests {
-    use super::{WeatherPicture, carry_begins, is_left_click, island_width, pin_boxes_from, picture_icon, start_hover_grows, width_to_report};
+    use super::{WeatherPicture, carry_begins, insert_slot_from_boxes, insert_slot_to_target, is_left_click, island_width, pin_boxes_from, picture_icon, start_hover_grows, width_to_report};
+
+    #[test]
+    fn left_launcher_insertion_slot_maps_to_exact_reorder_target() {
+        let boxes = pin_boxes_from(200.0, 4);
+        assert_eq!(insert_slot_from_boxes(&boxes, boxes[0][0] - 5.0), 0);
+        assert_eq!(insert_slot_from_boxes(&boxes, boxes[0][0] + 1.0), 0);
+        assert_eq!(insert_slot_from_boxes(&boxes, boxes[0][0] + boxes[0][2] - 1.0), 1);
+        assert_eq!(insert_slot_from_boxes(&boxes, boxes[3][0] + boxes[3][2] + 5.0), 4);
+        // Dragging item 1 (of 5):
+        assert_eq!(insert_slot_to_target(1, 0, 5), 0);
+        assert_eq!(insert_slot_to_target(1, 1, 5), 1);
+        assert_eq!(insert_slot_to_target(1, 2, 5), 1);
+        assert_eq!(insert_slot_to_target(1, 3, 5), 2);
+        assert_eq!(insert_slot_to_target(1, 5, 5), 4);
+        // Dragging item 3 (of 5) before item 0:
+        assert_eq!(insert_slot_to_target(3, 0, 5), 0);
+    }
 
     #[test]
     fn a_pressed_launcher_is_in_the_hand_only_after_the_pointer_has_moved_away() {

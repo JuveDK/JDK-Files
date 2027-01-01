@@ -489,8 +489,8 @@ impl MiddleIsland {
             return;
         }
         // the same apps in the same places (another window came to the front, a pin was read again from its own copy): an icon in the hand,
-        // the slides after a drop and a press stay as they are; apps that came or went change the indices they go by
-        let same_shape = items.len() == self.items.len() && items.iter().zip(&self.items).all(|(a, b)| item_name(a) == item_name(b));
+        // the slides after a drop and a press stay as they are; compare stable identity keys so a background window title change never cancels a drag.
+        let same_shape = items.len() == self.items.len() && items.iter().zip(&self.items).all(|(a, b)| item_identity_key(a) == item_identity_key(b));
         self.items = items;
         // (other windows, or the same ones under other icons)
         self.min_told = None;
@@ -1202,6 +1202,42 @@ impl MiddleIsland {
     }
 
     /// The left island's launchers: each app with its picture at `px` (device px), when it has come.
+    /// Optimistically reorders the left island's own launchers locally so a drag inside `LeftIsland`
+    /// settles immediately without waiting for the background pin-file write.
+    pub(super) fn reorder_left_local(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from >= self.left_own.len() || to >= self.left_own.len() || from == to {
+            return;
+        }
+        reorder::move_item(&mut self.left_own, from, to);
+        let groups = self.last_groups.clone();
+        let foreground = self.last_foreground;
+        self.apply(groups, foreground, cx);
+    }
+
+    /// Computes the pinned insertion slot (`0..=pinned_count`) under screen coordinates `at` (device px).
+    pub(super) fn insert_slot_at_screen(&self, at: (i32, i32), cx: &App) -> usize {
+        let pinned_n = self.items.iter().take_while(|i| matches!(i, DockItem::App(a) if a.pinned)).count();
+        if pinned_n == 0 {
+            return 0;
+        }
+        let Some(glass) = host::visible_glass_rect_on(self.mon, Kind::Middle, cx) else {
+            return pinned_n;
+        };
+        let unit = host::env_on(self.mon, cx).unit().max(0.1);
+        let vertical = host::vertical(cx);
+        let rel = if vertical {
+            (at.1 as f32 - glass.top as f32) / unit + self.last_glass[0]
+        } else {
+            (at.0 as f32 - glass.left as f32) / unit + self.last_glass[0]
+        };
+        for (i, &(sx, w)) in self.last_slots.iter().take(pinned_n).enumerate() {
+            if rel < sx + w * 0.5 {
+                return i;
+            }
+        }
+        pinned_n
+    }
+
     pub(super) fn left_pins(&self, px: f32) -> Vec<(rf_win::dock::DockApp, Option<std::sync::Arc<RenderImage>>)> {
         self.left_pins.iter().map(|(a, key, _)| (a.clone(), self.levels.get(key).map(|l| l.pick(px).clone()).or_else(|| self.icons.get(key)))).collect()
     }
@@ -1353,7 +1389,7 @@ impl MiddleIsland {
         let k = host::size_on(self.mon, cx);
         let pos = if host::vertical(cx) { point(ev.position.y, ev.position.x) } else { ev.position };
         let (x, y) = (f32::from(pos.x) / k, f32::from(pos.y) / k);
-        let left = ev.pressed_button == Some(MouseButton::Left);
+        let left = ev.pressed_button == Some(MouseButton::Left) || rf_win::dock::panel::any_button_down();
         if self.drag.is_none() {
             let Some((ix, x0, _)) = self.press_at else { return false };
             if !left {
@@ -1369,18 +1405,14 @@ impl MiddleIsland {
             }
         }
         if !left {
-            // the release happened where this view did not see it
-            self.end_drag(false, cx);
+            // The release happened where this view did not see the up message: commit if still over the dock
+            // (and `end_drag` cancels automatically if the pointer moved outside).
+            self.end_drag(true, cx);
             return true;
         }
         let now = self.now_ms();
-        // the magnification follows the icon in the hand as it follows the pointer; it was held where the button went down
-        let margin = host::insets_on(self.mon, Kind::Middle, cx).margins[if host::vertical(cx) { 1 } else { 0 }];
-        let bx = (f32::from(pos.x) - margin) / k;
-        let bell_moved = self.pointer_x.is_none_or(|old| (old - bx).abs() > 0.25);
-        self.pointer_x = Some(bx);
         let slid = self.drag.as_mut().is_some_and(|d| d.moved(x, y, self.last_glass, &self.last_slots, now));
-        if slid || bell_moved {
+        if slid {
             cx.notify();
         }
         true
@@ -1396,8 +1428,12 @@ impl MiddleIsland {
         let bounce = plan::lively_bounce(cx.try_global::<crate::settings::Settings>());
         let Some(drag) = reorder::Drag::begin(reorder::kinds(&self.items), ix, x, &self.last_slots, dur, bounce) else { return };
         self.drag = Some(drag);
-        // (the bell no longer stays where the button went down: it follows the icon in the hand)
-        self.frozen = None;
+        // Keep the magnification frozen at its pick-up shape for the whole drag so slots stay rock-steady
+        // under the pointer while the user positions the icon before or after any neighbour.
+        if self.frozen.is_none() {
+            let now = self.now_ms();
+            self.frozen = self.bell_x.or(self.pointer_x).map(|bx| (bx, self.presence.value(now)));
+        }
         self.settle = None;
         self.swallow_click = true;
         self.pressed_ix = None;
@@ -1411,8 +1447,7 @@ impl MiddleIsland {
 
     /// While an icon is in the hand, Escape and a button that is no longer down are looked for: the dock's windows are never
     /// activated, so no key reaches them, and a release that happened where the view did not see it must not leave the icon in the hand.
-    /// A button seen up for 80 ms is the lost release (a shorter while may be the release whose message is just in the queue). The
-    /// look is taken every 16 ms, a frame, because the same tick moves the picture that follows the pointer off the island.
+    /// If released without Escape, commit at the last seen dock position (which still cancels if the pointer was outside).
     fn watch_drag(&mut self, cx: &mut Context<Self>) {
         self.drag_watch = Some(cx.spawn(async move |this, cx| {
             let mut up = 0u32;
@@ -1422,9 +1457,14 @@ impl MiddleIsland {
                     if me.drag.is_none() {
                         return false;
                     }
-                    up = if rf_win::dock::panel::any_button_down() { 0 } else { up + 1 };
-                    if rf_win::dock::dragkeys::escape_down() || up >= 5 {
+                    if rf_win::dock::dragkeys::escape_down() {
                         me.end_drag(false, cx);
+                        return false;
+                    }
+                    me.sync_drag_from_cursor(cx);
+                    up = if rf_win::dock::panel::any_button_down() { 0 } else { up + 1 };
+                    if up >= 3 {
+                        me.end_drag(true, cx);
                         return false;
                     }
                     me.carry_picture(cx);
@@ -1435,6 +1475,30 @@ impl MiddleIsland {
                 }
             }
         }));
+    }
+
+    /// Feeds the current screen cursor into the active drag so dragging near/across the window's
+    /// hit-region boundary stays smooth even if Windows stops delivering `WM_MOUSEMOVE`.
+    fn sync_drag_from_cursor(&mut self, cx: &mut Context<Self>) {
+        let Some(at) = rf_win::dock::panel::cursor() else { return };
+        let Some(glass) = host::visible_glass_rect_on(self.mon, Kind::Middle, cx) else { return };
+        let unit = host::env_on(self.mon, cx).unit().max(0.1);
+        let vertical = host::vertical(cx);
+        let (x, y) = if vertical {
+            (
+                self.last_glass[0] + (at.1 as f32 - glass.top as f32) / unit,
+                self.last_glass[1] + (at.0 as f32 - glass.left as f32) / unit,
+            )
+        } else {
+            (
+                self.last_glass[0] + (at.0 as f32 - glass.left as f32) / unit,
+                self.last_glass[1] + (at.1 as f32 - glass.top as f32) / unit,
+            )
+        };
+        let now = self.now_ms();
+        if self.drag.as_mut().is_some_and(|d| d.moved(x, y, self.last_glass, &self.last_slots, now)) {
+            cx.notify();
+        }
     }
 
     /// The icon in the hand follows the pointer as a picture of its own once the pointer is off this island's glass, and is taken
@@ -1470,10 +1534,15 @@ impl MiddleIsland {
         let pointer = drag.pointer();
         // Let go over the left island: the app becomes one of that island's own launchers and leaves this one (the islands are
         // rebuilt when the pin file is written). Nothing is reordered here: the icon goes back to its slot until then.
-        let to_left = (commit && super::left::at_screen(rf_win::dock::panel::cursor(), cx)).then(|| self.items.get(drag.ix).cloned()).flatten();
+        let cursor_now = rf_win::dock::panel::cursor();
+        let to_left = (commit && super::left::at_screen(cursor_now, cx)).then(|| self.items.get(drag.ix).cloned()).flatten();
         let done = drag.finish(commit && to_left.is_none(), &self.last_slots, now);
+        self.frozen = None;
         if let Some(DockItem::App(app)) = to_left {
-            super::own_pins::pin_left_app(app, cx);
+            match super::left::drop_slot_at_screen(cursor_now, cx) {
+                Some(slot) => super::own_pins::pin_left_app_at(app, slot, cx),
+                None => super::own_pins::pin_left_app(app, cx),
+            }
         } else if done.drop != Landing::Nothing {
             self.commit_drop(done.drop, cx);
         }
@@ -1524,6 +1593,34 @@ impl MiddleIsland {
             super::actions::middle_click_app(app);
         }
     }
+}
+
+/// Stable identity key used to check whether a task-list refresh kept the same icons in the same order
+/// (ignoring transient window title changes while a drag is in progress).
+fn item_identity_key(item: &DockItem) -> &str {
+    match item {
+        DockItem::App(a) => &a.key,
+        DockItem::Place(rf_win::dock::Place::RecycleBin) => "__place:recycle_bin",
+        DockItem::Place(rf_win::dock::Place::Downloads) => "__place:downloads",
+        DockItem::Place(rf_win::dock::Place::TaskManager) => "__place:task_manager",
+        DockItem::Separator => "__separator",
+    }
+}
+
+/// Pinned insertion slot (`0..=pinned_count`) in whichever middle island sits under screen point `at` (device px).
+pub(super) fn drop_slot_at_screen(at: Option<(i32, i32)>, cx: &App) -> Option<usize> {
+    let at = at?;
+    for (mon, _) in host::dock_monitors(cx) {
+        let Some((_, hwnd)) = host::island_window_on(mon, Kind::Middle, cx) else { continue };
+        let Some(glass) = host::visible_glass_rect_on(mon, Kind::Middle, cx) else { continue };
+        if !rf_win::dock::startdrag::dropped_on_island(Some(at), Some(glass)) || rf_win::window::other_window_at_cursor(hwnd) {
+            continue;
+        }
+        if let Some(mid) = host::middle_island_on(mon, cx) {
+            return Some(mid.read(cx).insert_slot_at_screen(at, cx));
+        }
+    }
+    None
 }
 
 /// The screen x (device px) of the centre of an item that lies at `x`, `w` wide (dock units from the rest island's left edge), given the

@@ -472,47 +472,60 @@ fn save_pins(file: PinFile) {
     });
 }
 
-/// Whether an app of the dock is pinned in this Start, for the dock's menu of the app (issue 174: "When I pin it from the
-/// application icon in the middle dock, it does not appear" in Start). `None`: no row is offered (Windows' own Start is in use, the
-/// app is not in "All apps", or "All apps" has not been read yet: it is read now, for the next menu). Quick: the pin file and the
-/// list already read; never the shell's listing on the UI thread.
+/// Whether an app of the dock is pinned in this Start, for the dock's menu of the app.
+/// Always returns `Some(pinned)` whenever our own Start is enabled and the app has any launchable
+/// identity (matching "All apps" OR direct `.lnk`/`.exe`/AUMID pin), even before Start has been opened.
 pub fn dock_pin_state(app: &rf_win::dock::DockApp, cx: &App) -> Option<bool> {
     if !cx.global::<Settings>().dock_own_start {
         return None;
     }
     if let Some(view) = super::panel::view(cx).filter(|v| v.read(cx).pins_loaded) {
         let s = view.read(cx);
-        let i = startpins::app_for_dock(app, &s.apps)?;
-        return Some(s.pins.is_pinned(&s.apps[i].id));
+        if startpins::start_entry_for_dock(app, &s.apps).is_none() {
+            return None;
+        }
+        return Some(startpins::is_dock_app_pinned(&s.pins, app, &s.apps));
     }
-    let Some(apps) = quick_search::apps_if_read() else {
-        std::thread::spawn(|| {
-            let _ = quick_search::apps();
-        });
-        return None;
+    let apps = match quick_search::apps_if_read() {
+        Some(list) => list,
+        None => {
+            std::thread::spawn(|| {
+                let _ = quick_search::apps();
+            });
+            Arc::new(Vec::new())
+        }
     };
-    let i = startpins::app_for_dock(app, &apps)?;
+    if startpins::start_entry_for_dock(app, &apps).is_none() {
+        return None;
+    }
     let pinned = match pins_path().map(|p| startpins::load_checked(&p)) {
-        Some(Loaded::Found(f)) => f.is_pinned(&apps[i].id),
+        Some(Loaded::Found(f)) => startpins::is_dock_app_pinned(&f, app, &apps),
         _ => false,
     };
     Some(pinned)
 }
 
-/// Pins (or unpins) an app of the dock in this Start: in the open view's list when it has read its pins, else in the file, which
-/// the view reads when it opens.
+/// Pins (or unpins) an app of the dock in this Start: prefers its canonical "All apps" entry
+/// when present and falls back to pinning its direct `.lnk`/`.exe`/AUMID launcher so portable
+/// or custom dock apps can always be added to Start as well.
 pub fn pin_dock_app(app: rf_win::dock::DockApp, pin: bool, cx: &mut App) {
-    // (an open view whose app list does not hold this app yet is no dead end: the fallback below re-reads the list and
-    // the pin file, exactly as when no view is open)
     let mut done = false;
     if let Some(view) = super::panel::view(cx).filter(|v| v.read(cx).pins_loaded) {
         view.update(cx, |s, cx| {
-            let Some(i) = startpins::app_for_dock(&app, &s.apps) else { return };
-            let entry = s.apps[i].clone();
-            if !set_pin(&mut s.pins, &entry, pin) {
+            let changed = if pin {
+                let Some(entry) = startpins::start_entry_for_dock(&app, &s.apps) else { return };
+                set_pin(&mut s.pins, &entry, true)
+            } else if startpins::unpin_dock_app(&mut s.pins, &app, &s.apps) {
+                rf_win::dock::startdrag::tidy_folders(&mut s.pins.pins);
+                true
+            } else {
+                false
+            };
+            if !changed {
                 return;
             }
             s.rebuild_pin_cells();
+            s.prewarm_visible_icons(cx);
             save_pins(s.pins.clone());
             done = true;
             cx.notify();
@@ -523,12 +536,20 @@ pub fn pin_dock_app(app: rf_win::dock::DockApp, pin: bool, cx: &mut App) {
     }
     std::thread::spawn(move || {
         let apps = quick_search::apps();
-        let Some(i) = startpins::app_for_dock(&app, &apps) else {
-            log::info!("start pins: the dock's app is not in All apps, so it cannot be pinned in Start");
-            return;
-        };
         let Some(mut pins) = load_or_seed_pins(&apps) else { return };
-        if set_pin(&mut pins, &apps[i], pin) {
+        let changed = if pin {
+            let Some(entry) = startpins::start_entry_for_dock(&app, &apps) else {
+                log::info!("start pins: the dock's app has no launchable identity, so it cannot be pinned in Start");
+                return;
+            };
+            set_pin(&mut pins, &entry, true)
+        } else if startpins::unpin_dock_app(&mut pins, &app, &apps) {
+            rf_win::dock::startdrag::tidy_folders(&mut pins.pins);
+            true
+        } else {
+            false
+        };
+        if changed {
             save_pins(pins);
         }
     });
@@ -925,7 +946,31 @@ impl StartView {
         .detach();
     }
 
+    /// Ensures custom pinned apps from `start-pins.json` (such as portable `.exe` or `.lnk` apps
+    /// pinned from the dock that are not in Windows' `shell:AppsFolder`) have an entry in `self.apps`
+    /// so they resolve into tiles, load icons, and launch cleanly.
+    fn ensure_custom_pin_apps(&mut self) {
+        let missing: Vec<AppEntry> = self
+            .pins
+            .pins
+            .iter()
+            .filter(|pin| {
+                !self.apps.iter().any(|a| startpins::same_id(&a.id, &pin.id))
+                    && ((rf_win::apps::is_direct_file(&pin.id) && std::path::Path::new(&pin.id).exists())
+                        || pin.id.contains('!'))
+            })
+            .map(|pin| AppEntry { name: pin.name.clone(), id: pin.id.clone() })
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let mut combined = (*self.apps).clone();
+        combined.extend(missing);
+        self.apps = Arc::new(combined);
+    }
+
     fn rebuild_pin_cells(&mut self) {
+        self.ensure_custom_pin_apps();
         // (`resolve` and `shown_in` choose the same pins in the same order: a shown pin's file position and its app go together)
         let shown = rf_win::dock::startdrag::shown_in(&self.pins, &self.apps);
         let app_of: std::collections::HashMap<usize, usize> = shown.iter().copied().zip(self.pins.resolve(&self.apps).into_iter().map(|(i, _)| i)).collect();

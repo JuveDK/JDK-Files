@@ -358,6 +358,32 @@ impl PinFile {
         }
     }
 
+    /// Moves or pins an app from the middle island into the left island at visible index `at`
+    /// (clamped to the end of the alive left launchers).
+    pub fn pin_left_app_at(&mut self, app: &DockApp, at: usize, exists: impl Fn(&Path) -> bool) -> bool {
+        let alive = self.left_alive_indices(&exists);
+        let insert_at = if at >= alive.len() { self.left.len() } else { alive[at] };
+        if let Some(existing) = self.find_left(app) {
+            let target = insert_at.min(self.left.len().saturating_sub(1));
+            if existing == target {
+                return false;
+            }
+            let item = self.left.remove(existing);
+            let adj = if existing < insert_at { insert_at.saturating_sub(1) } else { insert_at }.min(self.left.len());
+            self.left.insert(adj, item);
+            return true;
+        }
+        let own = match self.find(app) {
+            Some(i) => self.pins.remove(i),
+            None => match pin_from_app(app) {
+                Some(pin) => pin,
+                None => return false,
+            },
+        };
+        self.left.insert(insert_at.min(self.left.len()), own);
+        true
+    }
+
     /// A launcher of the left island dragged back onto the middle island: it becomes a pin there again, at the end of the list.
     /// False when the left island does not hold it.
     pub fn pin_middle_app(&mut self, app: &DockApp) -> bool {
@@ -371,9 +397,43 @@ impl PinFile {
         }
     }
 
+    /// Moves a launcher of the left island to the middle island at visible pinned index `at`.
+    pub fn pin_middle_app_at(&mut self, app: &DockApp, at: usize, exists: impl Fn(&Path) -> bool) -> bool {
+        let Some(i) = self.find_left(app) else { return false };
+        let alive = self.alive_indices(&exists);
+        let insert_at = if at >= alive.len() { self.pins.len() } else { alive[at] };
+        let own = self.left.remove(i);
+        self.pins.insert(insert_at.min(self.pins.len()), own);
+        true
+    }
+
     /// The left island's launchers as it shows them: those whose program or shortcut still exists, in the file's order.
     pub fn left_alive(&self, exists: impl Fn(&Path) -> bool) -> Vec<PinnedApp> {
-        alive_in(&self.left, exists).into_iter().map(|i| self.left[i].to_pinned()).collect()
+        self.left_alive_indices(exists).into_iter().map(|i| self.left[i].to_pinned()).collect()
+    }
+
+    /// The file's indices of the left launchers [`left_alive`](Self::left_alive) returns, in the same order.
+    pub fn left_alive_indices(&self, exists: impl Fn(&Path) -> bool) -> Vec<usize> {
+        alive_in(&self.left, exists)
+    }
+
+    /// Reorders the left island's visible launcher at `from` to visible slot `to`, keeping any
+    /// temporarily-missing hidden entries at their file positions.
+    pub fn apply_left_order(&mut self, from: usize, to: usize, exists: impl Fn(&Path) -> bool) -> bool {
+        let alive = self.left_alive_indices(exists);
+        if from >= alive.len() || to >= alive.len() || from == to {
+            return false;
+        }
+        if from < to {
+            for k in from..to {
+                self.left.swap(alive[k], alive[k + 1]);
+            }
+        } else {
+            for k in (to..from).rev() {
+                self.left.swap(alive[k], alive[k + 1]);
+            }
+        }
+        true
     }
 
     /// The pins as the island shows them: those whose program or shortcut still exists (`exists`), in the file's order. A pin whose
@@ -1157,5 +1217,50 @@ mod relocate_tests {
         let alive = f.alive(|p| p == Path::new(r"C:\app\rustyfiles.exe"));
         assert_eq!(alive.len(), 1);
         assert_eq!(alive[0].name, "This PC");
+    }
+
+    #[test]
+    fn left_launchers_reorder_and_cross_island_insertion_keep_exact_positions() {
+        use super::{IconRec, LaunchRec, OwnPin, PinFile};
+        use crate::dock::model::{DockApp, IconSource, Launch};
+        use std::path::PathBuf;
+
+        let mk_pin = |name: &str| OwnPin {
+            name: name.into(),
+            aumid: None,
+            exe: Some(format!(r"c:\apps\{}.exe", name.to_lowercase())),
+            launch: LaunchRec::Exe { path: PathBuf::from(format!(r"C:\apps\{}.exe", name.to_lowercase())), args: String::new() },
+            icon: IconRec::File { path: PathBuf::from(format!(r"C:\apps\{}.exe", name.to_lowercase())) },
+        };
+        let mk_app = |name: &str| DockApp {
+            key: format!(r"c:\apps\{}.exe", name.to_lowercase()),
+            name: name.into(),
+            pinned: true,
+            launch: Some(Launch::Exe { path: PathBuf::from(format!(r"C:\apps\{}.exe", name.to_lowercase())), args: String::new() }),
+            icon: IconSource::File(PathBuf::from(format!(r"C:\apps\{}.exe", name.to_lowercase()))),
+            windows: Vec::new(),
+            active: false,
+        };
+        let mut f = PinFile {
+            version: 1,
+            seeded: true,
+            pins: vec![mk_pin("M1"), mk_pin("M2")],
+            left: vec![mk_pin("L1"), mk_pin("Hidden"), mk_pin("L2"), mk_pin("L3")],
+        };
+        let exists = |p: &Path| !p.to_string_lossy().to_lowercase().contains("hidden");
+        // Move visible L3 (visible ix 2) before L1 (visible ix 0) while preserving Hidden in file slot 1.
+        assert!(f.apply_left_order(2, 0, exists));
+        let left_names: Vec<&str> = f.left.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(left_names, vec!["L3", "Hidden", "L1", "L2"]);
+
+        // Move M2 from middle into left at visible index 1 (between L3 and L1).
+        assert!(f.pin_left_app_at(&mk_app("M2"), 1, exists));
+        assert_eq!(f.pins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["M1"]);
+        let visible_left: Vec<String> = f.left_alive(exists).into_iter().map(|p| p.name).collect();
+        assert_eq!(visible_left, vec!["L3", "M2", "L1", "L2"]);
+
+        // Move L1 from left back to middle at index 0 (before M1).
+        assert!(f.pin_middle_app_at(&mk_app("L1"), 0, exists));
+        assert_eq!(f.pins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["L1", "M1"]);
     }
 }

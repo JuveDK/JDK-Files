@@ -24,7 +24,8 @@ pub const DRAG_START: f32 = 5.0;
 /// How long an icon takes to slide into its new slot.
 pub const SLIDE_MS: u32 = 150;
 /// How far above the glass's top edge, or below its bottom edge, the pointer is "well outside the dock" (dock units).
-pub const OUTSIDE: f32 = 40.0;
+/// Generous headroom so dragging a fully-magnified icon does not accidentally cancel the reorder.
+pub const OUTSIDE: f32 = 96.0;
 /// How much bigger the icon in the hand is drawn (a fraction of its width), and how opaque.
 pub const LIFT_GROW: f32 = 0.08;
 pub const LIFT_OPACITY: f32 = 0.94;
@@ -569,12 +570,12 @@ mod tests {
         let k = row(true);
         assert_eq!(drop_result(&k, 0, 1, true), Landing::Nothing);
         assert_eq!(drop_result(&k, 2, 0, true), Landing::Nothing);
-        // the glass runs from y 12 to 84: forty units beyond either edge is outside, less is not
-        assert!(is_outside(-30.0, 12.0, 84.0));
-        assert!(!is_outside(-27.0, 12.0, 84.0));
+        // the glass runs from y 12 to 84: more than OUTSIDE beyond either edge is outside, less is not
+        assert!(is_outside(12.0 - OUTSIDE - 1.0, 12.0, 84.0));
+        assert!(!is_outside(12.0 - OUTSIDE + 1.0, 12.0, 84.0));
         assert!(!is_outside(50.0, 12.0, 84.0));
-        assert!(is_outside(125.0, 12.0, 84.0));
-        assert!(!is_outside(123.0, 12.0, 84.0));
+        assert!(is_outside(84.0 + OUTSIDE + 1.0, 12.0, 84.0));
+        assert!(!is_outside(84.0 + OUTSIDE - 1.0, 12.0, 84.0));
     }
 
     #[test]
@@ -815,7 +816,7 @@ mod tests {
         d.moved(100.0, 50.0, glass(), &s, NOW);
         assert_eq!(d.target(), 1);
         // the pointer goes well above the glass: the order is the old one again and the icon in the hand shows its place
-        assert!(d.moved(100.0, -60.0, glass(), &s, NOW + 20));
+        assert!(d.moved(100.0, glass()[1] - OUTSIDE - 20.0, glass(), &s, NOW + 20));
         assert!(d.is_outside());
         assert_eq!(d.target(), 0);
         assert!((d.held_x(&s, NOW + 20 + u64::from(SLIDE_MS)) - 12.0).abs() < 1e-3);

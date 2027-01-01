@@ -380,6 +380,102 @@ pub fn save(path: &Path, file: &PinFile) -> std::io::Result<()> {
     })
 }
 
+/// Direct launchable identifier for a dock app when it is not listed in Windows' "All apps"
+/// (for example portable `.exe` tools, custom `.lnk` shortcuts in `dock-pins/`, or packaged AUMIDs).
+pub fn dock_fallback_id(dock: &super::model::DockApp) -> Option<String> {
+    use super::model::Launch;
+    match dock.launch.as_ref() {
+        Some(Launch::Packaged(aumid)) if !aumid.trim().is_empty() => return Some(aumid.clone()),
+        Some(Launch::Link(path)) if !path.as_os_str().is_empty() => return Some(path.to_string_lossy().into_owned()),
+        Some(Launch::Exe { path, .. }) if !path.as_os_str().is_empty() => return Some(path.to_string_lossy().into_owned()),
+        _ => {}
+    }
+    let (aumid, exe) = super::model::jump_identity(dock);
+    if let Some(id) = aumid.filter(|s| !s.trim().is_empty() && s.contains('!')) {
+        return Some(id);
+    }
+    exe.map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Candidate identifiers (AUMID, shortcut path, executable path) that could represent `dock` in `start-pins.json`.
+fn dock_candidate_ids(dock: &super::model::DockApp) -> Vec<String> {
+    use super::model::Launch;
+    let mut ids = Vec::new();
+    if !dock.key.trim().is_empty() {
+        ids.push(dock.key.clone());
+    }
+    match dock.launch.as_ref() {
+        Some(Launch::Packaged(aumid)) if !aumid.trim().is_empty() => ids.push(aumid.clone()),
+        Some(Launch::Link(path)) | Some(Launch::Exe { path, .. }) if !path.as_os_str().is_empty() => {
+            ids.push(path.to_string_lossy().into_owned());
+        }
+        _ => {}
+    }
+    let (aumid, exe) = super::model::jump_identity(dock);
+    if let Some(id) = aumid.filter(|s| !s.trim().is_empty()) {
+        ids.push(id);
+    }
+    if let Some(p) = exe {
+        ids.push(p.to_string_lossy().into_owned());
+    }
+    ids
+}
+
+fn pin_matches_candidate(pin_id: &str, candidate: &str) -> bool {
+    if same_id(pin_id, candidate) {
+        return true;
+    }
+    if Path::new(pin_id).is_absolute() && Path::new(candidate).is_absolute() && same_program(pin_id, candidate) {
+        return true;
+    }
+    known_folder_id(pin_id).is_some_and(|expanded| same_id(&expanded, candidate) || (Path::new(candidate).is_absolute() && same_program(&expanded, candidate)))
+}
+
+/// Whether `dock` is currently pinned in `pins` (matching either its canonical "All apps" entry
+/// or a direct file/AUMID pin created from the dock).
+pub fn is_dock_app_pinned(pins: &PinFile, dock: &super::model::DockApp, apps: &[App]) -> bool {
+    if let Some(i) = app_for_dock(dock, apps)
+        && pins.is_pinned(&apps[i].id)
+    {
+        return true;
+    }
+    let candidates = dock_candidate_ids(dock);
+    pins.pins
+        .iter()
+        .any(|p| candidates.iter().any(|c| pin_matches_candidate(&p.id, c)))
+}
+
+/// Removes any pin matching `dock` from `pins` (both canonical "All apps" id and direct dock fallback id).
+pub fn unpin_dock_app(pins: &mut PinFile, dock: &super::model::DockApp, apps: &[App]) -> bool {
+    let mut changed = false;
+    if let Some(i) = app_for_dock(dock, apps) {
+        changed |= pins.unpin(&apps[i].id);
+    }
+    let candidates = dock_candidate_ids(dock);
+    let before = pins.pins.len();
+    pins.pins
+        .retain(|p| !candidates.iter().any(|c| pin_matches_candidate(&p.id, c)));
+    changed || pins.pins.len() != before
+}
+
+/// Builds an [`App`] entry suitable for pinning `dock` in Start: prefers the canonical "All apps"
+/// entry when present, and falls back to the dock app's direct `.lnk` / `.exe` / AUMID identity.
+pub fn start_entry_for_dock(dock: &super::model::DockApp, apps: &[App]) -> Option<App> {
+    if let Some(i) = app_for_dock(dock, apps) {
+        return Some(apps[i].clone());
+    }
+    let id = dock_fallback_id(dock)?;
+    let name = if dock.name.trim().is_empty() {
+        Path::new(&id)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| id.clone())
+    } else {
+        dock.name.clone()
+    };
+    Some(App { name, id })
+}
+
 /// The "All apps" entry of an app on the dock, by position in `apps`: the entry whose id is the app's AppUserModelID or program,
 /// or whose id is that program under a known folder (`{GUID}\path`, as "All apps" names a program that has no AppUserModelID of
 /// its own). `None`: the app is not in "All apps" (a program started from a folder of its own), so it cannot be pinned in Start.
@@ -423,7 +519,13 @@ fn dock_app_in(key: &str, name: &str, launch: Option<&super::model::Launch>, app
             names.push(p.clone());
             exes.push(p);
         }
-        Some(Launch::Link(_)) | None => {}
+        Some(Launch::Link(path)) => {
+            let p = path.to_string_lossy().into_owned();
+            if !p.is_empty() {
+                names.push(p);
+            }
+        }
+        None => {}
     }
     if key.contains('\\') || key.contains('/') {
         exes.push(key.to_string());
@@ -1196,6 +1298,34 @@ mod tests {
         assert_eq!(pf.pins[5].folder.as_deref(), Some("Carpeta"));
         assert_eq!(pf.pins[8].folder.as_deref(), Some("Carpeta 2"));
         assert_eq!(pf.pins[40].id, "custom.tool");
+    }
+
+    #[test]
+    fn dock_portable_and_link_apps_can_be_pinned_and_unpinned_without_all_apps() {
+        use crate::dock::model::{DockApp, IconSource, Launch};
+        use std::path::PathBuf;
+
+        let dock_portable = DockApp {
+            key: r"d:\miherra\autoruns64.exe".into(),
+            name: "Autoruns64".into(),
+            pinned: true,
+            launch: Some(Launch::Link(PathBuf::from(r"C:\Users\u\AppData\Roaming\rustyfiles\dock-pins\Autoruns64.lnk"))),
+            icon: IconSource::File(PathBuf::from(r"D:\MIHERRA\Autoruns64.exe")),
+            windows: Vec::new(),
+            active: false,
+        };
+        let empty_apps: Vec<App> = Vec::new();
+        let entry = start_entry_for_dock(&dock_portable, &empty_apps).expect("portable dock app yields fallback Start entry");
+        assert_eq!(entry.name, "Autoruns64");
+        assert!(entry.id.ends_with("Autoruns64.lnk"));
+
+        let mut pf = PinFile::default();
+        assert!(!is_dock_app_pinned(&pf, &dock_portable, &empty_apps));
+        assert!(pf.pin(&entry));
+        assert!(is_dock_app_pinned(&pf, &dock_portable, &empty_apps));
+        assert!(unpin_dock_app(&mut pf, &dock_portable, &empty_apps));
+        assert!(!is_dock_app_pinned(&pf, &dock_portable, &empty_apps));
+        assert!(pf.pins.is_empty());
     }
 
     /// This PC's taskbar pins against its "All apps": which of them the dock's menu could pin in Start. A look, not a check.
