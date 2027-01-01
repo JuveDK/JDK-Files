@@ -139,7 +139,8 @@ fn mixer_slider_width(panel_width: f32) -> f32 {
 
 fn mixer_col_slider_width(col_width: f32, with_icon: bool) -> f32 {
     let icon_space = if with_icon { MIXER_ICON + MIXER_ROW_GAP } else { 0.0 };
-    let chrome = 2.0 * MIXER_COL_PAD + icon_space + MIXER_ROW_GAP + MIXER_VALUE_W;
+    // Include 2 px for the card's 1 px left/right border so 100% never clips on the right edge.
+    let chrome = 2.0 * MIXER_COL_PAD + 2.0 + icon_space + MIXER_ROW_GAP + MIXER_VALUE_W;
     (col_width - chrome).max(MIXER_MIN_SLIDER_W)
 }
 
@@ -667,6 +668,7 @@ impl CcView {
         self.mute_ask = None;
         self.mic_drag = None;
         self.mic_mute_ask = None;
+        self.mixer_route_until = None;
         self.reported = (self.width(cx), self.height(cx));
         self.start_live(cx);
         cx.notify();
@@ -958,10 +960,11 @@ impl CcView {
                 .collect();
             self.mixer_mirrors.insert(app_key.clone(), next_states);
         }
-        self.mixer_route_until = Some(Instant::now() + Duration::from_millis(550));
+        self.mixer_route_until = Some(Instant::now() + Duration::from_millis(650));
         self.refit(cx);
         cx.notify();
 
+        let route_epoch = self.mixer_gen;
         let key_bg = app_key;
         cx.spawn(async move |this, cx| {
             let _ = cx
@@ -979,16 +982,18 @@ impl CcView {
                     )
                 })
                 .await;
-            cx.background_executor().timer(Duration::from_millis(600)).await;
+            cx.background_executor().timer(Duration::from_millis(650)).await;
             let _ = this.update(cx, |me, cx| {
-                me.mixer_route_until = None;
-                if me.shown && me.is_open(Detail::Mixer) {
-                    me.read_mixer(cx);
+                if me.mixer_gen == route_epoch {
+                    me.mixer_route_until = None;
+                    if me.shown && me.is_open(Detail::Mixer) {
+                        me.read_mixer(cx);
+                    }
                 }
             });
             cx.background_executor().timer(Duration::from_millis(700)).await;
             let _ = this.update(cx, |me, cx| {
-                if me.shown && me.is_open(Detail::Mixer) {
+                if me.mixer_gen == route_epoch && me.shown && me.is_open(Detail::Mixer) {
                     me.read_mixer(cx);
                 }
             });
@@ -2744,6 +2749,12 @@ impl CcView {
                 .child(format!("×{active_count} Sync"))
         });
 
+        // For 3+ peripherals, move the output chips onto their own wrapping strip so the app
+        // title is never squashed to 0 px or clipped by horizontal overflow.
+        let chips_separate = chips.len() >= 3;
+        let inline_chips = if chips_separate { Vec::new() } else { std::mem::take(&mut chips) };
+        let chips_row = (!chips.is_empty()).then(|| h_flex().w_full().flex_wrap().gap(px(4.)).items_center().children(chips));
+
         let mut top_line = h_flex()
             .min_h(px(24.))
             .w_full()
@@ -2760,9 +2771,9 @@ impl CcView {
                     .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
                     .child(picture),
             )
-            .child(div().flex_1().min_w_0().truncate().text_xs().font_weight(FontWeight::SEMIBOLD).child(label))
+            .child(div().flex_1().min_w(px(64.)).truncate().text_xs().font_weight(FontWeight::SEMIBOLD).child(label))
             .children(sync_badge)
-            .children(chips);
+            .children(inline_chips);
 
         let mut card = v_flex()
             .w_full()
@@ -2780,7 +2791,7 @@ impl CcView {
             } else {
                 div().text_xs().text_color(secondary).child(((frac * 100.0).round() as i32).to_string()).into_any_element()
             };
-            card = card.child(top_line).child(
+            card = card.child(top_line).children(chips_row).child(
                 h_flex()
                     .h(px(24.))
                     .w_full()
@@ -2799,7 +2810,7 @@ impl CcView {
             } else {
                 div().text_xs().text_color(secondary).child(((frac * 100.0).round() as i32).to_string()).into_any_element()
             };
-            card = card.child(top_line).child(
+            card = card.child(top_line).children(chips_row).child(
                 h_flex()
                     .h(px(24.))
                     .w_full()

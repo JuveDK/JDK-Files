@@ -510,17 +510,23 @@ struct ActiveRenderOut {
 }
 
 /// Services one secondary output up to `max_queued_frames` (keeps WASAPI queue at 2.67–10 ms).
+/// Returns `false` if the endpoint was invalidated/unplugged and should be dropped from the hub.
 // SAFETY: Caller ensures COM MTA is active on this render thread.
-unsafe fn pump_render_output(o: &mut ActiveRenderOut) {
+unsafe fn pump_render_output(o: &mut ActiveRenderOut) -> bool {
     // SAFETY: Owned WASAPI interfaces accessed strictly on this COM MTA thread.
     unsafe {
-        let Ok(padding) = o.stream.client.GetCurrentPadding() else {
-            return;
+        let padding = match o.stream.client.GetCurrentPadding() {
+            Ok(p) => p,
+            Err(e) => {
+                // AUDCLNT_E_DEVICE_INVALIDATED (0x88890004) / AUDCLNT_E_SERVICE_NOT_RUNNING (0x88890010)
+                let code = e.code().0 as u32;
+                return code != 0x8889_0004 && code != 0x8889_0010 && code != 0x8889_0017;
+            }
         };
         let target_cap = o.stream.max_queued_frames.min(o.stream.buffer_frames);
         let room = target_cap.saturating_sub(padding) as usize;
         if room == 0 {
-            return;
+            return true;
         }
         let need_stereo = room * 2;
         if o.stereo_buf.len() < need_stereo {
@@ -528,7 +534,7 @@ unsafe fn pump_render_output(o: &mut ActiveRenderOut) {
         }
         let ch = o.stream.channels as usize;
         let Some(total_samples) = room.checked_mul(ch).filter(|&s| s <= isize::MAX as usize / std::mem::size_of::<f32>()) else {
-            return;
+            return true;
         };
         o.asrc.pull_stereo(&mut o.consumer, &mut o.stereo_buf[..need_stereo], room);
         let target_gain = o.gain.effective_gain();
@@ -537,7 +543,7 @@ unsafe fn pump_render_output(o: &mut ActiveRenderOut) {
                 let _ = o.stream.render.ReleaseBuffer(room as u32, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
             }
             o.last_gain = 0.0;
-            return;
+            return true;
         }
         if (target_gain - o.last_gain).abs() > 1e-4 {
             apply_ramp_interleaved(&mut o.stereo_buf[..need_stereo], 2, o.last_gain, target_gain);
@@ -550,6 +556,15 @@ unsafe fn pump_render_output(o: &mut ActiveRenderOut) {
             expand_stereo_to_channels(&o.stereo_buf[..need_stereo], dst, ch);
             let _ = o.stream.render.ReleaseBuffer(room as u32, 0);
         }
+        true
+    }
+}
+
+fn rebuild_wait_handles(stop_event: HANDLE, outs: &[ActiveRenderOut], handles: &mut Vec<HANDLE>) {
+    handles.clear();
+    handles.push(stop_event);
+    for o in outs {
+        handles.push(o.stream.event);
     }
 }
 
@@ -592,20 +607,21 @@ fn run_render_hub(
     }
 
     let mut handles: Vec<HANDLE> = Vec::with_capacity(outs.len() + 1);
-    handles.push(stop_event.0);
-    for o in &outs {
-        handles.push(o.stream.event);
-    }
+    rebuild_wait_handles(stop_event.0, &outs, &mut handles);
 
-    while !stop.load(Ordering::Acquire) {
+    while !stop.load(Ordering::Acquire) && !outs.is_empty() {
         // SAFETY: All handles in `handles` remain valid for the lifetime of this worker loop.
         let waited = unsafe { WaitForMultipleObjects(&handles, false, 10) };
         if stop.load(Ordering::Acquire) || waited.0 == WAIT_OBJECT_0.0 {
             break;
         }
-        for o in &mut outs {
+        let before = outs.len();
+        outs.retain_mut(|o| {
             // SAFETY: COM MTA is active on this render thread.
-            unsafe { pump_render_output(o) };
+            unsafe { pump_render_output(o) }
+        });
+        if outs.len() != before {
+            rebuild_wait_handles(stop_event.0, &outs, &mut handles);
         }
     }
 }
@@ -733,25 +749,27 @@ fn drain_capture_packets(capture: &IAudioCaptureClient, producers: &mut [SpscPro
 }
 
 /// Resolves the root ancestor PID(s) sharing the same executable so `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`
-/// captures the app AND every browser/audio-utility child subprocess reliably.
+/// captures the app AND every browser/audio-utility child subprocess reliably — even if a sandboxed
+/// audio helper's intermediate parent exited and left it orphaned.
 fn resolve_capture_root_pids(pids: &[u32], exe: Option<&Path>) -> Vec<u32> {
     let parent_map = crate::appvolume::process_parents_snapshot();
-    let fallback_pids = if pids.is_empty() {
-        exe.map(crate::appvolume::sibling_pids_for_exe).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let source_pids: &[u32] = if pids.is_empty() { &fallback_pids } else { pids };
-    let target_exe = exe
-        .map(|p| p.to_string_lossy().to_ascii_lowercase())
-        .or_else(|| source_pids.first().and_then(|&p| crate::tasklist::process_exe_path(p)).map(|p| p.to_string_lossy().to_ascii_lowercase()));
+    let exe_path_owned = exe
+        .map(Path::to_path_buf)
+        .or_else(|| pids.first().and_then(|&p| crate::tasklist::process_exe_path(p)));
+    let target_exe = exe_path_owned.as_deref().map(|p| p.to_string_lossy().to_ascii_lowercase());
+    let mut source_pids: Vec<u32> = pids.iter().copied().filter(|&p| p > 4).collect();
+    if let Some(ref ep) = exe_path_owned {
+        let mut seen_src: HashSet<u32> = source_pids.iter().copied().collect();
+        for sib in crate::appvolume::sibling_pids_for_exe(ep) {
+            if seen_src.insert(sib) {
+                source_pids.push(sib);
+            }
+        }
+    }
 
     let mut roots: Vec<u32> = Vec::new();
     let mut seen: HashSet<u32> = HashSet::new();
-    for &start_pid in source_pids {
-        if start_pid <= 4 {
-            continue;
-        }
+    for start_pid in source_pids {
         let mut cur = start_pid;
         for _ in 0..16 {
             let Some(&parent) = parent_map.get(&cur) else { break };
@@ -785,6 +803,7 @@ struct ActiveWorker {
 impl ActiveWorker {
     fn is_alive(&self) -> bool {
         self.capture_thread.as_ref().is_some_and(|t| !t.is_finished())
+            && self.render_thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 
     fn shutdown(mut self) {

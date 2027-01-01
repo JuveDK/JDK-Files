@@ -632,22 +632,27 @@ mod wasapi {
         last_gain: f32,
     }
 
-    fn pump_mirror_output(o: &mut ActiveMirror, paused: bool, primary_queued_us: u32) {
+    /// Pumps one secondary mirror output; returns `false` if the endpoint was invalidated/unplugged.
+    fn pump_mirror_output(o: &mut ActiveMirror, paused: bool, primary_queued_us: u32) -> bool {
         // SAFETY: Owned WASAPI interfaces accessed strictly on this COM MTA thread.
         unsafe {
-            let Ok(padding) = o.stream.client.GetCurrentPadding() else {
-                return;
+            let padding = match o.stream.client.GetCurrentPadding() {
+                Ok(p) => p,
+                Err(e) => {
+                    let code = e.code().0 as u32;
+                    return code != 0x8889_0004 && code != 0x8889_0010 && code != 0x8889_0017;
+                }
             };
             let target_cap = o.stream.max_queued_frames.min(o.stream.buffer_frames);
             let room = target_cap.saturating_sub(padding) as usize;
             if room == 0 {
-                return;
+                return true;
             }
             if paused {
                 if let Ok(_ptr) = o.stream.render.GetBuffer(room as u32) {
                     let _ = o.stream.render.ReleaseBuffer(room as u32, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
                 }
-                return;
+                return true;
             }
             // Dynamically phase-lock this mirror's ring buffer to `primary_queued - mirror_queued`
             // so both peripherals emit identical samples at the same millisecond (~0–2 ms desync).
@@ -657,7 +662,7 @@ mod wasapi {
 
             let ch = o.stream.channels as usize;
             let Some(total_samples) = room.checked_mul(ch).filter(|&s| s <= isize::MAX as usize / std::mem::size_of::<f32>()) else {
-                return;
+                return true;
             };
             let need_stereo = room * 2;
             if o.stereo_buf.len() < need_stereo {
@@ -670,7 +675,7 @@ mod wasapi {
                     let _ = o.stream.render.ReleaseBuffer(room as u32, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
                 }
                 o.last_gain = 0.0;
-                return;
+                return true;
             }
             if (target_gain - o.last_gain).abs() > 1e-4 {
                 apply_ramp_interleaved(&mut o.stereo_buf[..need_stereo], 2, o.last_gain, target_gain);
@@ -683,6 +688,15 @@ mod wasapi {
                 expand_stereo_to_channels(&o.stereo_buf[..need_stereo], dst, ch);
                 let _ = o.stream.render.ReleaseBuffer(room as u32, 0);
             }
+            true
+        }
+    }
+
+    fn rebuild_mirror_handles(stop_event: HANDLE, outs: &[ActiveMirror], handles: &mut Vec<HANDLE>) {
+        handles.clear();
+        handles.push(stop_event);
+        for o in outs {
+            handles.push(o.stream.event);
         }
     }
 
@@ -713,14 +727,11 @@ mod wasapi {
         }
 
         let mut handles: Vec<HANDLE> = Vec::with_capacity(outs.len() + 1);
-        handles.push(stop_event.0);
-        for o in &outs {
-            handles.push(o.stream.event);
-        }
+        rebuild_mirror_handles(stop_event.0, &outs, &mut handles);
 
         let mut was_paused = false;
 
-        while !ctrl.stop.load(Ordering::Acquire) {
+        while !ctrl.stop.load(Ordering::Acquire) && !outs.is_empty() {
             // SAFETY: All handles remain valid for the entire loop lifetime.
             let waited = unsafe { WaitForMultipleObjects(&handles, false, 10) };
             if ctrl.stop.load(Ordering::Acquire) || waited.0 == WAIT_OBJECT_0.0 {
@@ -743,8 +754,10 @@ mod wasapi {
             was_paused = paused;
 
             let primary_queued_us = ctrl.primary_queued_us.load(Ordering::Acquire);
-            for o in &mut outs {
-                pump_mirror_output(o, paused, primary_queued_us);
+            let before = outs.len();
+            outs.retain_mut(|o| pump_mirror_output(o, paused, primary_queued_us));
+            if outs.len() != before {
+                rebuild_mirror_handles(stop_event.0, &outs, &mut handles);
             }
         }
     }

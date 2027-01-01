@@ -290,13 +290,15 @@ fn device_sessions(dev: &IMMDevice, system: bool) -> Vec<Session> {
             let Ok(volume) = control.cast::<ISimpleAudioVolume>() else { continue };
             let display_name = control.GetDisplayName().map(take_pwstr).unwrap_or_default();
             let grouping = control.GetGroupingParam().unwrap_or_default();
-            // Hide our internal mirror sessions AND any unnamed/stale sessions belonging to
-            // ANY `rustyfiles.exe` process (both `--shell` dock and sibling explorer instances)
-            // so switching peripherals never spawns duplicate "rustyfiles" rows in the mixer.
-            // Named JDK-Files media players keep `OWN_MEDIA_MARKER` and stay individually visible.
+            // Hide our internal mirror sessions, any unnamed/stale sessions from THIS dock
+            // `--shell` process (which only opens mirror/notification streams), and stale INACTIVE
+            // unnamed ghosts from sibling `rustyfiles.exe` explorer processes — while preserving
+            // active Media Foundation / rustdecoder video playbacks and named `OWN_MEDIA_MARKER` sessions.
+            let is_own_media = is_own_media_raw(&display_name, &grouping);
+            let is_cur_pid = pid == GetCurrentProcessId();
             if grouping.data3 == crate::audio_mirror::MIRROR_SESSION_MARKER
                 || display_name == crate::audio_mirror::MIRROR_DISPLAY_TAG
-                || (!is_system && !is_own_media_raw(&display_name, &grouping) && is_self_executable_pid(pid))
+                || (!is_system && !is_own_media && (is_cur_pid || (!active && is_self_executable_pid(pid))))
             {
                 continue;
             }
@@ -999,6 +1001,44 @@ fn write_media_route_file(
     ok
 }
 
+/// Serializes concurrent `set_app_outputs` background tasks so rapid peripheral chip clicks
+/// always execute in FIFO order and never overwrite a newer route with an older one.
+static ROUTE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Waits briefly for Windows AudioPolicyConfig to migrate an external app's WASAPI session onto
+/// `primary_device_id`, then applies the promoted `(volume, muted)` directly onto the new session.
+fn apply_promoted_level_on_device(primary_device_id: &str, app_key: &str, vol: f32, muted: bool) {
+    let mut pending = PendingOp::default();
+    pending.merge(WriteOp::Volume(vol));
+    pending.merge(WriteOp::Mute(muted));
+    for attempt in 0..5u8 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        let applied = {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(en) = enumerator()
+                && let Some(dev) = device_by_id(&en, primary_device_id)
+            {
+                let mut count = 0usize;
+                for s in device_sessions(&dev, true).iter().filter(|s| session_key(s) == app_key) {
+                    apply_session_pending(s, pending);
+                    count += 1;
+                }
+                count > 0
+            } else {
+                false
+            }
+        };
+        if applied {
+            return;
+        }
+    }
+    // Paused app whose session hasn't moved yet: apply via fallback queue across endpoints.
+    set_mixer_level(primary_device_id, app_key, vol);
+    set_mixer_muted(primary_device_id, app_key, muted);
+}
+
 /// Applies the complete set of active output peripherals for one mixer app:
 /// - `primary_device_id` receives the app's native audio stream (via `AudioPolicyConfig` for external apps,
 ///   or the primary WASAPI sink for JDK-Files media windows).
@@ -1016,6 +1056,7 @@ pub fn set_app_outputs(
     change_primary: bool,
     promoted_level: Option<(f32, bool)>,
 ) -> bool {
+    let _route_guard = ROUTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let extras: Vec<String> = extra_device_ids
         .iter()
         .filter(|id| !id.trim().is_empty() && id.as_str() != primary_device_id)
@@ -1029,12 +1070,11 @@ pub fn set_app_outputs(
     let mut ok = true;
     if change_primary {
         ok &= route_mixer_app(pids, exe, None, primary_device_id);
-        if let Some((vol, muted)) = promoted_level {
-            set_mixer_level(primary_device_id, app_key, vol);
-            set_mixer_muted(primary_device_id, app_key, muted);
-        }
     }
     let mirror_ok = crate::audio_mirror::set_external_mirrors(app_key, pids, exe, &extras);
+    if change_primary && let Some((vol, muted)) = promoted_level {
+        apply_promoted_level_on_device(primary_device_id, app_key, vol, muted);
+    }
     ok && mirror_ok
 }
 
