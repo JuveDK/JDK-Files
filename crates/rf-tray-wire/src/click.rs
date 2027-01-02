@@ -288,7 +288,7 @@ pub fn decode(version: IconVersion, wparam: usize, lparam: isize) -> Decoded {
 mod tests {
     use super::ev as e;
     use super::*;
-    use crate::tray_wire::XorShift;
+    use crate::XorShift;
 
     const V0: IconVersion = IconVersion::V0;
     const V3: IconVersion = IconVersion::V3;

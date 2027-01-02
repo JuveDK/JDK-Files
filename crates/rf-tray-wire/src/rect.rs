@@ -173,7 +173,7 @@ pub(crate) mod tests_support {
 mod tests {
     use super::tests_support::*;
     use super::*;
-    use crate::tray_wire::XorShift;
+    use crate::XorShift;
 
     #[test]
     fn golden_parses_and_round_trips() {

@@ -167,8 +167,8 @@ mod tests {
         assert!(!existing_log_acceptable(&LOG_HEADER.as_bytes()[..LOG_HEADER.len() - 1]), "a prefix of the header is not the header");
         assert!(!existing_log_acceptable(b" # rf-win tray_spy log"));
     }
-    use crate::tray_wire::notify::tests_support::golden_full;
-    use crate::tray_wire::{appbar, rect, service, XorShift};
+    use crate::notify::tests_support::golden_full;
+    use crate::{appbar, rect, service, XorShift};
 
     #[test]
     fn hex_dump_format() {
@@ -217,7 +217,7 @@ mod tests {
         let mut raw = golden_full();
         let evil = "a\"b\\c\nd\u{7}";
         raw[0x20..0x20 + 256].fill(0);
-        crate::tray_wire::notify::tests_support::put_wide(&mut raw, 0x20, evil);
+        crate::notify::tests_support::put_wide(&mut raw, 0x20, evil);
         let d = describe_block(1, &raw);
         assert!(d.contains("tip=\"a\\\"b\\\\c\\u{a}d\\u{7}\""), "{d}");
         assert_eq!(d.lines().count(), 1, "one line per block, whatever the text holds");
@@ -227,7 +227,7 @@ mod tests {
     fn long_text_is_cut() {
         let mut raw = golden_full();
         raw[0x20..0x20 + 256].fill(0);
-        crate::tray_wire::notify::tests_support::put_wide(&mut raw, 0x20, &"x".repeat(120));
+        crate::notify::tests_support::put_wide(&mut raw, 0x20, &"x".repeat(120));
         let d = describe_block(1, &raw);
         assert!(d.contains(&format!("tip=\"{}...\"", "x".repeat(80))), "{d}");
     }

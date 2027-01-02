@@ -269,10 +269,9 @@ pub enum IconKey {
 
 /// Shared by the tests of this module family: a deterministic random source (xorshift64*), so no crate is needed and a failing run can
 /// be repeated.
-#[cfg(test)]
-pub(crate) struct XorShift(pub u64);
+#[doc(hidden)]
+pub struct XorShift(pub u64);
 
-#[cfg(test)]
 impl XorShift {
     pub fn next(&mut self) -> u64 {
         let mut x = self.0;

@@ -4,9 +4,14 @@
     into the stable production folder %LOCALAPPDATA%\rustyfiles\bin\.
 #>
 param(
-    [string]$SourceDir = 'D:\RustBuildCache\target\fast',
+    [string]$Profile = 'fast',
+    [string]$SourceDir = '',
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'rustyfiles\bin')
 )
+
+if ([string]::IsNullOrWhiteSpace($SourceDir)) {
+    $SourceDir = Join-Path 'D:\RustBuildCache\target' $Profile
+}
 
 $ErrorActionPreference = 'Stop'
 $bins = @('rustyfiles.exe', 'rustyfiles-elevated.exe', 'rustyfiles-shellguard.exe', 'directlook.exe')

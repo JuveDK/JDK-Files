@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/rf-core", "crates/rf-win", "crates/rf-startup", "crates/rf-glass", "crates/rf-linux", "crates/rf-app", "crates/rf-nearby", "crates/rf-archive", "crates/rf-dialog", "crates/rf-shellguard", "crates/rf-elevate", "crates/rf-launcher", "crates/rf-player", "crates/rustdecoder", "crates/rf-jxl", "crates/rf-convert", "tools/gpustress"]
+members = ["crates/rf-core", "crates/rf-win", "crates/rf-startup", "crates/rf-glass", "crates/rf-tray-wire", "crates/rf-linux", "crates/rf-app", "crates/rf-nearby", "crates/rf-archive", "crates/rf-dialog", "crates/rf-shellguard", "crates/rf-elevate", "crates/rf-launcher", "crates/rf-player", "crates/rustdecoder", "crates/rf-jxl", "crates/rf-convert", "tools/gpustress"]
 # The macOS app (Swift in macos/, its Rust bridge in crates/rf-mac) is built on the Mac only, as a workspace of its own.
 exclude = ["crates/rf-mac", "macos", "vendor/velopack", "vendor/rf-gpui"]
 
@@ -15,6 +15,7 @@ rf-core = { path = "crates/rf-core" }
 rf-win = { path = "crates/rf-win" }
 rf-startup = { path = "crates/rf-startup" }
 rf-glass = { path = "crates/rf-glass" }
+rf-tray-wire = { path = "crates/rf-tray-wire" }
 rf-linux = { path = "crates/rf-linux" }
 libc = "0.2"
 rf-player = { path = "crates/rf-player" }
@@ -218,6 +219,20 @@ inherits = "release"
 lto = false
 codegen-units = 16
 incremental = true
+
+# Ultra-fast incremental iteration profile: unoptimized workspace crates, lightly optimized third-party deps,
+# no debug info, max codegen parallelism.
+#   cargo build --profile dev-fast -p rf-app --bin rustyfiles   →   target/dev-fast/rustyfiles.exe
+[profile.dev-fast]
+inherits = "dev"
+opt-level = 0
+debug = false
+codegen-units = 256
+incremental = true
+
+[profile.dev-fast.package."*"]
+opt-level = 1
+debug = false
 
 [patch.crates-io]
 # rf-gpui: our fork of the official GPUI (github.com/gelenmedya/rf-gpui, branch `rf`; what it carries is in its FORK.md).

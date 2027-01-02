@@ -529,8 +529,8 @@ pub fn nif_names(flags: u32) -> String {
 
 /// Golden byte blocks for tests, written with absolute literal offsets of the block (header 8 + the offsets of the note), on purpose
 /// not through the constants above, so that a wrong constant is caught.
-#[cfg(test)]
-pub(crate) mod tests_support {
+#[doc(hidden)]
+pub mod tests_support {
     pub fn put32(b: &mut [u8], at: usize, v: u32) {
         b[at..at + 4].copy_from_slice(&v.to_le_bytes());
     }
@@ -569,7 +569,7 @@ pub(crate) mod tests_support {
 mod tests {
     use super::tests_support::*;
     use super::*;
-    use crate::tray_wire::XorShift;
+    use crate::XorShift;
 
     fn full() -> NotifyIconRequest {
         NotifyIconRequest::parse(&golden_full()).expect("golden block parses")

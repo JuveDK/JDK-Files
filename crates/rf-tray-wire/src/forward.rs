@@ -252,8 +252,8 @@ pub fn should_retry(outcome: Outcome) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tray_wire::XorShift;
-    use crate::tray_wire::notify::tests_support::golden_full;
+    use crate::XorShift;
+    use crate::notify::tests_support::golden_full;
 
     fn me() -> SelfIdentity {
         SelfIdentity { hwnd: 100, pid: 5000, exe: "tray_spy.exe".into() }

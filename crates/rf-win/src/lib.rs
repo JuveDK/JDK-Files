@@ -156,7 +156,7 @@ pub mod thumb_disk;
 mod thumb_limit;
 pub mod thumbs;
 pub mod tray;
-pub mod tray_wire;
+pub use rf_tray_wire as tray_wire;
 pub mod trayhost;
 pub mod watch;
 pub mod net_policy;
