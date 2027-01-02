@@ -43,11 +43,11 @@ use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::Shell::SHFreeShared;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumPropsExW, EnumWindows, FindWindowExW, GWL_EXSTYLE,
+    AllowSetForegroundWindow, CS_DBLCLKS, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumPropsExW, EnumWindows, FindWindowExW, GWL_EXSTYLE,
     FindWindowW, GetClassNameW, GetMessageW, GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON, HWND_BROADCAST, HWND_MESSAGE, HWND_TOPMOST, ICONINFO, IsWindow, KillTimer,
-    LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, RemovePropW, SMTO_ABORTIFHUNG, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    LWA_ALPHA, MSG, MSGFLT_ALLOW, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, RemovePropW, SMTO_ABORTIFHUNG, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SendNotifyMessageW, SetLayeredWindowAttributes, SetPropW, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, UnregisterClassW, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_QUERYENDSESSION, WM_SETTINGCHANGE,
+    ShowWindow, TranslateMessage, UnregisterClassW, WM_APP, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_QUERYENDSESSION, WM_SETTINGCHANGE,
     WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     GetIconInfo, InSendMessage,
 };
@@ -70,6 +70,9 @@ use crate::tray_wire::TRAY_CLASS;
 pub const FORWARD_TIMEOUT_MS: u32 = 4000;
 
 const TIMER_TICK: usize = 1;
+/// Posted to our own `Shell_TrayWnd` once `core.set_self`, `LIFE` and the message loop are in place, so the initial
+/// `TaskbarCreated` broadcast never runs while `LIFE` is `None` or before the loop can pump replies and keep ours first.
+const WM_START_BROADCAST: u32 = WM_APP + 1;
 
 fn hwnd_of(h: isize) -> HWND {
     HWND(h as *mut c_void)
@@ -472,6 +475,13 @@ impl TrayWindow for Win32Window {
             // 1x1 and hidden; `mirror` gives it Explorer's rectangle
             let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!(""), WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 1, 1, None, None, Some(hinst.into()), None)
                 .map_err(|e| format!("CreateWindowExW: {e}"))?;
+            // Allow UIPI-filtered tray messages from any integrity level (e.g. if the host runs elevated or a sandboxed app sends WM_COPYDATA).
+            let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+            let _ = ChangeWindowMessageFilterEx(hwnd, WM_TRAY_LOAD_IN_PROC, MSGFLT_ALLOW, None);
+            let tc = TASKBAR_CREATED.with(Cell::get);
+            if tc != 0 {
+                let _ = ChangeWindowMessageFilterEx(hwnd, tc, MSGFLT_ALLOW, None);
+            }
             self.hwnd = Some(hwnd);
             self.child = CreateWindowExW(Default::default(), child_class, w!(""), WS_CHILD, 0, 0, 1, 1, Some(hwnd), None, Some(hinst.into()), None).ok();
             let bc = WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(band_proc), hInstance: hinst.into(), lpszClassName: BAND_CLASS_W, ..Default::default() };
@@ -658,6 +668,16 @@ fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         WM_TIMER if wp.0 == TIMER_TICK => {
             tick();
+            LRESULT(0)
+        }
+        WM_START_BROADCAST => {
+            LIFE.with(|l| {
+                if let Ok(mut g) = l.try_borrow_mut()
+                    && let Some(life) = g.as_mut()
+                {
+                    life.broadcast_start();
+                }
+            });
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
@@ -881,7 +901,7 @@ fn host_thread(cfg: &TrayHostConfig, shared: Arc<Shared>, hs: &Handshake, ready:
     CORE.with(|c| *c.borrow_mut() = Some(core.clone()));
     let mut life = Lifecycle::new(Win32Window::new(cfg.visible), Win32Broadcast { taskbar_created: tc }, cfg.broadcast_on_start);
     let explorer = core.explorer_tray();
-    if let Err(e) = life.start(explorer) {
+    if let Err(e) = life.start_window(explorer) {
         let _ = ready.send(Err(e));
         CORE.with(|c| *c.borrow_mut() = None);
         return;
@@ -901,6 +921,12 @@ fn host_thread(cfg: &TrayHostConfig, shared: Arc<Shared>, hs: &Handshake, ready:
     if closed_meanwhile {
         // (the starter gave up while the window was being made: it is closed by our own message loop, which ends and unwinds as usual)
         request_close(me);
+    } else if cfg.broadcast_on_start && me != 0 {
+        // Post the initial broadcast so it runs once GetMessageW is actively pumping and LIFE/core.set_self are live.
+        // SAFETY: `me` is our own valid `Shell_TrayWnd` handle owned by this thread; posting a private `WM_APP` message carries no pointers.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd_of(me)), WM_START_BROADCAST, WPARAM(0), LPARAM(0));
+        }
     }
     let _ = ready.send(Ok(()));
 

@@ -94,6 +94,23 @@ pub struct Balloon {
     pub at_ms: u64,
 }
 
+/// A cached icon from a previous run of this host in the same Windows session, to be re-seeded once its owner window and process are
+/// verified live (`Shared::seed_live`). Allows icons whose programs ignore `TaskbarCreated` or run elevated to reappear immediately.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeedIcon {
+    pub key: IconKey,
+    pub hwnd: u32,
+    pub uid: u32,
+    pub callback: Option<u32>,
+    pub version: IconVersion,
+    pub version_known: bool,
+    pub tip: String,
+    pub state: u32,
+    pub image: Option<Arc<IconBitmap>>,
+    pub owner_pid: u32,
+    pub owner_exe: String,
+}
+
 /// One icon of the notification area.
 #[derive(Clone, Debug)]
 pub struct TrayIcon {
@@ -284,6 +301,38 @@ impl TrayModel {
     fn bump(&mut self) -> u64 {
         self.generation += 1;
         self.generation
+    }
+
+    /// Seeds one live-verified icon from a previous run of the host. Returns its fresh [`IconId`] if inserted, or `None` when the model
+    /// already holds that key, the model is full, or the owner process is unknown (`owner_pid == 0`).
+    pub fn seed(&mut self, seed: SeedIcon) -> Option<IconId> {
+        if seed.owner_pid == 0 || self.icons.len() >= MAX_ICONS || self.find(&seed.key).is_some() {
+            return None;
+        }
+        self.seq += 1;
+        self.next_id += 1;
+        let g = self.bump();
+        let id = IconId(self.next_id);
+        let image_generation = u64::from(seed.image.is_some());
+        self.icons.push(TrayIcon {
+            id,
+            key: seed.key,
+            hwnd: seed.hwnd,
+            uid: seed.uid,
+            callback: seed.callback,
+            version: seed.version,
+            version_known: seed.version_known,
+            tip: clamp_chars(&seed.tip, MAX_TIP_CHARS),
+            state: seed.state,
+            image: seed.image,
+            owner_pid: seed.owner_pid,
+            owner_exe: seed.owner_exe,
+            added_seq: self.seq,
+            generation: g,
+            image_generation,
+            balloon: None,
+        });
+        Some(id)
     }
 
     /// Removes an icon (it was deleted, or its owner is gone). False when there was none.
@@ -972,5 +1021,36 @@ mod tests {
         assert!(IconBitmap::new(0, 4, vec![]).is_none());
         assert!(IconBitmap::new(2, 2, vec![0; 15]).is_none());
         assert_eq!(format!("{:?}", bitmap(16, 16, 9)), "IconBitmap(16x16)");
+    }
+
+    #[test]
+    fn seed_inserts_once_and_subsequent_readd_merges_without_duplicating() {
+        let mut m = TrayModel::new();
+        let seed = SeedIcon {
+            key: IconKey::Wnd { hwnd: 0x55, uid: 1 },
+            hwnd: 0x55,
+            uid: 1,
+            callback: Some(0x8001),
+            version: IconVersion::V4,
+            version_known: true,
+            tip: "Seeded".into(),
+            state: 0,
+            image: Some(bitmap(16, 16, 7)),
+            owner_pid: 4242,
+            owner_exe: "app.exe".into(),
+        };
+        let id = m.seed(seed.clone()).expect("first seed");
+        assert!(m.seed(seed).is_none(), "duplicate key ignored");
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.icons()[0].id, id);
+        assert_eq!(m.icons()[0].version, IconVersion::V4);
+        // Subsequent NIM_ADD refused by Explorer merges in place and preserves version
+        let mut d = data(0x55, 1, nif::TIP);
+        d.tip = "Fresh".into();
+        let o = m.apply(&req(Nim::Add, d), Prepared { explorer_accepted: Some(false), ..none() });
+        assert_eq!(o.note, ApplyNote::ReAdded);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.icons()[0].tip, "Fresh");
+        assert_eq!(m.icons()[0].version, IconVersion::V4);
     }
 }

@@ -12,7 +12,7 @@ use std::time::Duration;
 use crossbeam_channel::Receiver;
 
 use super::handshake::Handshake;
-use super::model::TrayEvent;
+use super::model::{SeedIcon, TrayEvent};
 use super::shared::Shared;
 use super::traits::OwnerSend;
 use super::view::TrayView;
@@ -32,11 +32,13 @@ pub struct TrayHostConfig {
     /// Make the window visible (click-through, almost fully transparent) instead of hidden. A hidden window is what the research
     /// note's other implementations use by default; this is for the day a program turns out to look at the window's visibility.
     pub visible: bool,
+    /// Cached icons from an earlier run in the same Windows session, verified live before being seeded into the model.
+    pub seed_icons: Vec<SeedIcon>,
 }
 
 impl Default for TrayHostConfig {
     fn default() -> Self {
-        TrayHostConfig { log_only: false, rect_packing: None, broadcast_on_start: true, visible: false }
+        TrayHostConfig { log_only: false, rect_packing: None, broadcast_on_start: true, visible: false, seed_icons: Vec::new() }
     }
 }
 
@@ -56,9 +58,15 @@ impl TrayHost {
     pub fn start(cfg: TrayHostConfig) -> Result<TrayHost, String> {
         let (shared, events) = Shared::new();
         let shared = Arc::new(shared);
+        let owners: Arc<dyn OwnerSend> = Arc::new(win::Win32Owners);
+        if !cfg.log_only && !cfg.seed_icons.is_empty() {
+            let restored = shared.seed_live(cfg.seed_icons.clone(), &*owners);
+            if restored > 0 {
+                log::info!("tray host: restored {restored} live icon(s) from session cache");
+            }
+        }
         let handshake = Arc::new(Handshake::new());
         let (thread, done) = win::spawn(&cfg, shared.clone(), handshake.clone())?;
-        let owners: Arc<dyn OwnerSend> = Arc::new(win::Win32Owners);
         Ok(TrayHost { view: TrayView::new(shared, owners, cfg.log_only), events, handshake, done, thread: Some(thread) })
     }
 

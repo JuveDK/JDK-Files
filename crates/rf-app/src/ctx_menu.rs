@@ -668,6 +668,13 @@ impl FolderView {
             }
             None => {}
         }
+        // a program file (a .bat script, a portable .exe, a .lnk) in our own Start: Windows' own "Pin to Start" verb is left out of
+        // this menu on purpose (it does nothing outside Explorer), so the entry is ours. The radial HUD is built from these rows.
+        if items.len() == 1 && !single_dir && !in_archive && let Some(pinned) = crate::dock::start::file_pin_state(&items[0], cx) {
+            let file = items[0].clone();
+            let label = if pinned { t!("Başlat'tan kaldır") } else { t!("Başlat'a sabitle") };
+            v.push(Item::action(label, icon(L::Pin), move |_, cx| crate::dock::start::pin_file(file.clone(), !pinned, cx)));
+        }
         // a folder of the user's own in the sidebar's Drives section (issue 408)
         if full && single_dir && crate::archive_view::split(&target_dir).is_none() && target_dir.parent().is_some() {
             let d = target_dir.clone();

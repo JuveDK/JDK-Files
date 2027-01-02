@@ -179,7 +179,10 @@ pub fn on_settings(cx: &mut App) {
     }
 
     cx.global_mut::<BannerHost>().mute_windows = want_mute;
-    // While starting up (`access_state.is_none()`), avoid spuriously re-enabling Windows banners
+    // Immediately suppress native Windows toast banner windows at the WinEvent layer whenever
+    // JDK-Files owns notifications, so even Alarms/Priority/Focus-Assist-bypass toasts never duplicate.
+    rf_win::dock::toastpos::set_suppress_native(want_on && want_mute);
+    // While starting up (`access_state.is_none()`), avoid spuriously re-abling Windows banners
     // before `BannerEvent::Access` arrives (which raced with muting and left Windows Unrestricted).
     if want_on && want_mute && access_state.is_none() {
         return;
@@ -255,6 +258,7 @@ pub fn window_ids(cx: &App) -> Vec<WindowId> {
 
 /// Clean shutdown when the dock process exits: stops watcher, restores Windows' native banner state, closes windows.
 pub fn shutdown(cx: &mut App) {
+    rf_win::dock::toastpos::set_suppress_native(false);
     if !cx.has_global::<BannerHost>() {
         return;
     }

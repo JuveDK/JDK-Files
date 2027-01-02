@@ -19,14 +19,31 @@
 //! opening), and a banner whose bottom is below the work area's while its top is above it is moved UP to stand on it.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetMessageW, GetWindowLongW, GetWindowRect, MSG,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, TranslateMessage, WINEVENT_OUTOFCONTEXT, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
+    SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, TranslateMessage, WINEVENT_OUTOFCONTEXT, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
 };
+
+/// When true, JDK-Files owns notification banners and suppresses every native Windows toast banner
+/// (`ShellExperienceHost` `CoreWindow` with toast styles) immediately on show/move so duplicates never appear.
+static SUPPRESS_NATIVE: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables instant suppression of Windows' native floating toast banners.
+pub fn set_suppress_native(suppress: bool) {
+    SUPPRESS_NATIVE.store(suppress, Ordering::Relaxed);
+}
+
+/// Whether a window rectangle fits the bounds of a floating Windows toast banner (and not the larger
+/// Notification Centre / Calendar flyout).
+pub fn is_toast_banner_rect(win: RECT) -> bool {
+    let (w, h) = (win.right - win.left, win.bottom - win.top);
+    w > 0 && h > 0 && w <= MAX_W && h <= MAX_H
+}
 
 /// A banner is narrower and lower than this (physical px); the notification centre is not.
 const MAX_W: i32 = 700;
@@ -91,6 +108,22 @@ fn place(hwnd: HWND) {
     }
     let mut win = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut win) }.is_err() {
+        return;
+    }
+    if SUPPRESS_NATIVE.load(Ordering::Relaxed) && is_toast_banner_rect(win) {
+        // SAFETY: `hwnd` is a validated ShellExperienceHost toast banner CoreWindow; async hide never blocks our hook thread.
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+            )
+        };
+        log::debug!("dock: suppressed native Windows notification banner");
         return;
     }
     let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
@@ -178,5 +211,8 @@ mod tests {
         assert!(!is_toast_styles(0x9400_0000 | WS_CHILD.0, WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0), "child windows must be ignored");
         // Floating Windows toast banner: top-level WS_POPUP + WS_EX_NOACTIVATE | WS_EX_TOPMOST (plus WS_EX_TOOLWINDOW / NOREDIRECTIONBITMAP).
         assert!(is_toast_styles(0x9400_0000, 0x0820_0088));
+        assert!(is_toast_banner_rect(r(2164, 1184, 2560, 1336)));
+        assert!(is_toast_banner_rect(r(2164, 1327, 2560, 1336)), "opening toast sliver is also suppressed");
+        assert!(!is_toast_banner_rect(r(1900, 300, 2560, 1380)), "notification centre flyout is never suppressed");
     }
 }

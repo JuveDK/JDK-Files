@@ -505,6 +505,59 @@ pub fn dock_pin_state(app: &rf_win::dock::DockApp, cx: &App) -> Option<bool> {
     Some(pinned)
 }
 
+/// Whether a program file (`.exe`, `.bat`, `.cmd`, `.lnk`) is pinned in this Start, for the file menu and the radial HUD. `None` when
+/// our own Start is off or the file cannot be a pin.
+pub fn file_pin_state(path: &std::path::Path, cx: &App) -> Option<bool> {
+    if !cx.global::<Settings>().dock_own_start {
+        return None;
+    }
+    let id = path.to_string_lossy();
+    if !rf_win::apps::is_direct_file(&id) {
+        return None;
+    }
+    if let Some(view) = super::panel::view(cx).filter(|v| v.read(cx).pins_loaded) {
+        return Some(view.read(cx).pins.is_pinned(&id));
+    }
+    let pinned = match pins_path().map(|p| startpins::load_checked(&p)) {
+        Some(Loaded::Found(f)) => f.is_pinned(&id),
+        _ => false,
+    };
+    Some(pinned)
+}
+
+/// Pins (or unpins) a program file of the user's own (a `.bat` script, a portable `.exe`, a `.lnk`) in this Start, by its path.
+pub fn pin_file(path: PathBuf, pin: bool, cx: &mut App) {
+    let id = path.to_string_lossy().into_owned();
+    if !rf_win::apps::is_direct_file(&id) {
+        return;
+    }
+    let name = path.file_stem().map_or_else(|| id.clone(), |s| s.to_string_lossy().into_owned());
+    let entry = AppEntry { name, id };
+    let mut done = false;
+    if let Some(view) = super::panel::view(cx).filter(|v| v.read(cx).pins_loaded) {
+        view.update(cx, |s, cx| {
+            if !set_pin(&mut s.pins, &entry, pin) {
+                return;
+            }
+            s.rebuild_pin_cells();
+            s.prewarm_visible_icons(cx);
+            save_pins(s.pins.clone());
+            done = true;
+            cx.notify();
+        });
+        if done {
+            return;
+        }
+    }
+    std::thread::spawn(move || {
+        let apps = quick_search::apps();
+        let Some(mut pins) = load_or_seed_pins(&apps) else { return };
+        if set_pin(&mut pins, &entry, pin) {
+            save_pins(pins);
+        }
+    });
+}
+
 /// Pins (or unpins) an app of the dock in this Start: prefers its canonical "All apps" entry
 /// when present and falls back to pinning its direct `.lnk`/`.exe`/AUMID launcher so portable
 /// or custom dock apps can always be added to Start as well.

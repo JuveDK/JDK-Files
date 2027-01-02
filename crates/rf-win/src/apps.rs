@@ -33,13 +33,14 @@ pub fn parsing_of(id: &str) -> String {
     if is_direct_file(id) { id.to_string() } else { format!("{APPS_FOLDER}\\{id}") }
 }
 
-/// Whether an entry's id is an absolute shortcut (`.lnk`) or executable (`.exe`) file on disk
+/// Whether an entry's id is an absolute shortcut (`.lnk`), executable (`.exe`) or batch script (`.bat` / `.cmd`) file on disk
 /// rather than a `shell:AppsFolder` id.
 pub fn is_direct_file(id: &str) -> bool {
     let p = Path::new(id);
     p.is_absolute()
-        && p.extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("exe"))
+        && p.extension().is_some_and(|e| {
+            e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd")
+        })
 }
 
 /// The Start menu's shortcuts (`(name, file)`) under `roots`, three folders deep.

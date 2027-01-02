@@ -32,9 +32,29 @@ foreach ($b in $bins) {
     }
 }
 
-# Brief swap (<1s) only after all files are staged and verified
+# Brief swap (<1s) only after all files are staged and verified.
+# First ask the running dock and main windows to shut down cleanly so TrayHost flushes its session cache and restores Explorer's taskbar cleanly.
+try {
+    $sid = (Get-Process -Id $PID).SessionId
+    $sessSuffix = if ($sid -gt 1) { "-s$sid" } else { "" }
+    $pipeName = "rustyfiles-dock-$($env:USERNAME)$sessSuffix"
+    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName, [System.IO.Pipes.PipeDirection]::Out)
+    $pipe.Connect(400)
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes("stop`n")
+    $pipe.Write($bytes, 0, $bytes.Length)
+    $pipe.Flush()
+    $pipe.Dispose()
+} catch {
+    # Dock pipe absent or already closing; proceed with window close / fallback.
+}
+Get-Process rustyfiles -ErrorAction SilentlyContinue | ForEach-Object { try { [void]$_.CloseMainWindow() } catch {} }
+$deadline = (Get-Date).AddMilliseconds(2500)
+while ((Get-Date) -lt $deadline) {
+    if (-not (Get-Process rustyfiles, rustyfiles-shellguard -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 100
+}
 Get-Process rustyfiles, rustyfiles-shellguard -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 600
+Start-Sleep -Milliseconds 300
 
 foreach ($b in $staged) {
     $dst = Join-Path $InstallDir $b

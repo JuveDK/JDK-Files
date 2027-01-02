@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
 
-use super::model::{ApplyOutcome, IconId, Prepared, Snapshot, TrayEvent, TrayModel};
+use super::model::{ApplyOutcome, IconId, Prepared, SeedIcon, Snapshot, TrayEvent, TrayModel};
+use super::traits::OwnerSend;
 use crate::tray_wire::notify::{Nim, NotifyIconRequest};
 use crate::tray_wire::{IconKey, Rect};
 
@@ -212,6 +213,52 @@ impl Shared {
         self.state.lock().fallback_rect = rect;
     }
 
+    /// Seeds cached icons from a previous run of this host after checking outside the lock that each owner window still exists and
+    /// belongs to the same process (and program file name when readable). Returns how many live icons were restored.
+    pub(crate) fn seed_live(&self, seeds: Vec<SeedIcon>, owners: &dyn OwnerSend) -> usize {
+        if seeds.is_empty() {
+            return 0;
+        }
+        let live: Vec<SeedIcon> = seeds
+            .into_iter()
+            .filter(|s| {
+                if s.owner_pid == 0 {
+                    return false;
+                }
+                let hwnd = crate::tray_wire::sign_extend_handle(s.hwnd);
+                if !owners.is_window(hwnd) || owners.owner_pid(hwnd) != Some(s.owner_pid) {
+                    return false;
+                }
+                if !s.owner_exe.is_empty()
+                    && let Some(actual) = owners.owner_exe(s.owner_pid)
+                    && !actual.is_empty()
+                    && !actual.eq_ignore_ascii_case(&s.owner_exe)
+                {
+                    return false;
+                }
+                true
+            })
+            .collect();
+        if live.is_empty() {
+            return 0;
+        }
+        let (events, g) = {
+            let mut st = self.state.lock();
+            let mut events = Vec::with_capacity(live.len());
+            for seed in live {
+                if let Some(id) = st.model.seed(seed) {
+                    events.push(TrayEvent::Added(id));
+                }
+            }
+            (events, st.model.generation())
+        };
+        let count = events.len();
+        if count > 0 {
+            self.publish(g, &events);
+        }
+        count
+    }
+
     /// Removes an icon whose owner is gone. True if it was there.
     pub(crate) fn drop_icon(&self, id: IconId) -> bool {
         let (removed, g) = {
@@ -295,5 +342,51 @@ mod tests {
         bump(&c.adds);
         bump(&c.forwarded);
         assert_eq!(c.snapshot().summary(), "adds 2, forwarded 1");
+    }
+
+    #[test]
+    fn seed_live_restores_only_verified_live_owners() {
+        use super::super::fakes::FakeOwners;
+        use crate::tray_wire::IconVersion;
+        let (s, rx) = Shared::new();
+        let owners = FakeOwners::new();
+        owners.add_window(0x10, 100);
+        owners.set_exe(100, "firewallx-tray.exe");
+        // PID reused by another executable: must be rejected
+        owners.add_window(0x20, 200);
+        owners.set_exe(200, "other.exe");
+        // Process whose exe cannot be queried (elevated/PPL): still accepted when HWND + PID match
+        owners.add_window(0x30, 300);
+
+        let mk = |hwnd: u32, pid: u32, exe: &str| SeedIcon {
+            key: IconKey::Wnd { hwnd, uid: 1 },
+            hwnd,
+            uid: 1,
+            callback: Some(0x8001),
+            version: IconVersion::V4,
+            version_known: true,
+            tip: "Test".into(),
+            state: 0,
+            image: None,
+            owner_pid: pid,
+            owner_exe: exe.into(),
+        };
+        let restored = s.seed_live(
+            vec![
+                mk(0x10, 100, "FirewallX-Tray.exe"),
+                mk(0x20, 200, "old.exe"),
+                mk(0x30, 300, "restricted.exe"),
+                mk(0x40, 400, "dead.exe"),
+            ],
+            &owners,
+        );
+        assert_eq!(restored, 2);
+        let snap = s.snapshot();
+        assert_eq!(snap.icons.len(), 2);
+        assert_eq!(snap.icons[0].owner_pid, 100);
+        assert_eq!(snap.icons[1].owner_pid, 300);
+        assert!(matches!(rx.try_recv(), Ok(TrayEvent::Added(_))));
+        assert!(matches!(rx.try_recv(), Ok(TrayEvent::Added(_))));
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -43,10 +43,12 @@ pub const ENV_NO_START_BROADCAST: &str = "RUSTYFILES_TRAY_NO_START_BROADCAST";
 
 /// A status line is written at most this often, and only if messages came since the last one.
 const REPORT_EVERY: Duration = Duration::from_secs(30);
-/// How often the reporting thread wakes: to look at the host thread's heartbeat and to see whether a line is due. It waits on the
-/// quit channel meanwhile, so ending the host wakes it at once; nothing else wakes it, and it never reads the event hints (those are
-/// the strip's).
-const REPORT_POLL: Duration = Duration::from_secs(5);
+/// How often the reporting thread wakes: to look at the host thread's heartbeat, persist session tray icons on change, and see
+/// whether a status line is due. It waits on the quit channel meanwhile, so ending the host wakes it at once; nothing else wakes it,
+/// and it never reads the event hints (those are the strip's).
+const REPORT_POLL: Duration = Duration::from_secs(2);
+/// Do not overwrite a previous session cache with an empty snapshot during the first few seconds after startup.
+const EMPTY_SAVE_GRACE: Duration = Duration::from_secs(10);
 /// The host thread ticks every 250 ms; this long without a tick is reported as a stall (once).
 const STALL_AFTER_SECS: u64 = 15;
 
@@ -89,6 +91,7 @@ pub fn config_from(log_only: Option<&str>, packing: Option<&str>, visible: Optio
         rect_packing: rect_packing_from(packing),
         visible: visible_from(visible),
         broadcast_on_start: !no_start_broadcast_from(no_start_broadcast),
+        seed_icons: Vec::new(),
     }
 }
 
@@ -158,6 +161,9 @@ pub fn stop(cx: &mut App) {
     drop(quit);
     // the strip stops reading the model, and is told it is gone, before the host's window goes
     drop(feed);
+    if !log_only {
+        super::tray_session::save(&view.snapshot());
+    }
     let (counts, icons) = (view.counts(), view.icon_count());
     host.stop();
     log::info!("tray host: stopped; {}", counts_phrase(&counts, icons, log_only));
@@ -169,13 +175,16 @@ pub fn view(cx: &App) -> Option<TrayView> {
 }
 
 fn start(cx: &mut App) {
-    let cfg = config_from(
+    let mut cfg = config_from(
         std::env::var(ENV_LOG_ONLY).ok().as_deref(),
         std::env::var(ENV_RECT_PACKING).ok().as_deref(),
         std::env::var(ENV_VISIBLE).ok().as_deref(),
         std::env::var(ENV_NO_START_BROADCAST).ok().as_deref(),
     );
     let log_only = cfg.log_only;
+    if !log_only {
+        cfg.seed_icons = super::tray_session::load();
+    }
     log::info!(
         "tray host: starting (log only: {}, rectangle answers: {}, window visible: {}, start broadcast: {})",
         if log_only { "yes" } else { "no" },
@@ -210,6 +219,7 @@ fn spawn_reporter(view: TrayView, quit: crossbeam_channel::Receiver<()>, log_onl
         let mut watch = StallWatch::new(STALL_AFTER_SECS);
         let mut last_line = Instant::now();
         let mut messages_then = 0u64;
+        let mut last_saved_gen = view.generation();
         // (nothing is ever sent on the channel: anything but a timeout, a disconnect, is the signal to end)
         while let Err(RecvTimeoutError::Timeout) = quit.recv_timeout(REPORT_POLL) {
             match watch.observe(view.heartbeat(), began.elapsed().as_secs()) {
@@ -221,6 +231,16 @@ fn spawn_reporter(view: TrayView, quit: crossbeam_channel::Receiver<()>, log_onl
                     log::warn!("tray host: the host thread ticks again after {secs} s");
                 }
                 None => {}
+            }
+            if !log_only {
+                let gen_now = view.generation();
+                if gen_now != last_saved_gen {
+                    let snap = view.snapshot();
+                    if !snap.icons.is_empty() || began.elapsed() >= EMPTY_SAVE_GRACE {
+                        super::tray_session::save(&snap);
+                        last_saved_gen = snap.generation;
+                    }
+                }
             }
             let counts = view.counts();
             if report_due(counts.messages, messages_then, last_line.elapsed()) {

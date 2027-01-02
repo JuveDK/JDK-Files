@@ -11,6 +11,9 @@ use super::traits::{Broadcast, TrayWindow};
 
 /// The tick period.
 pub const TICK_MS: u32 = 250;
+/// One follow-up `TaskbarCreated` broadcast after startup settles (1.5 s: after Explorer's taskbar hide/restore has finished), so any
+/// program whose first response raced with Explorer raising its own `Shell_TrayWnd` still registers cleanly with our host.
+pub const SETTLE_BROADCAST_TICKS: u32 = 6;
 /// Mirror Explorer's rectangles every this many ticks (4 s).
 pub const MIRROR_EVERY: u32 = 16;
 /// Sweep for dead owners every this many ticks (5 s).
@@ -75,6 +78,28 @@ impl<W: TrayWindow, B: Broadcast> Lifecycle<W, B> {
         Ok(())
     }
 
+    /// Two-phase start for the real host thread: creates and mirrors the window and ensures it is first in Z-order WITHOUT broadcasting
+    /// yet, so the caller can publish its handle to the relay and thread-local state and enter its message loop before calling
+    /// [`broadcast_start`].
+    pub fn start_window(&mut self, explorer_tray: Option<isize>) -> Result<(), String> {
+        if self.started {
+            return Ok(());
+        }
+        self.window.create()?;
+        self.started = true;
+        self.window.mirror(explorer_tray);
+        let _ = self.keep_first();
+        Ok(())
+    }
+
+    /// Sends the initial `TaskbarCreated` broadcast once the window is live and its message loop is running.
+    pub fn broadcast_start(&mut self) {
+        if self.started && self.broadcast_on_start {
+            let _ = self.keep_first();
+            self.broadcast.taskbar_created();
+        }
+    }
+
     /// Destroys the window first, then broadcasts. Safe to call twice and when `start` failed: then nothing happens at all.
     pub fn stop(&mut self) {
         if !self.started {
@@ -106,6 +131,9 @@ impl<W: TrayWindow, B: Broadcast> Lifecycle<W, B> {
         }
         self.ticks = self.ticks.wrapping_add(1);
         let mut work = TickWork { raised: self.keep_first(), ..TickWork::default() };
+        if self.broadcast_on_start && self.ticks == SETTLE_BROADCAST_TICKS {
+            self.broadcast.taskbar_created();
+        }
         if self.ticks.is_multiple_of(MIRROR_EVERY) {
             self.window.mirror(explorer_tray);
             work.mirrored = true;
@@ -332,5 +360,27 @@ mod tests {
         w.set_first(false);
         l.on_taskbar_created(Some(3));
         assert_eq!(*log.lock(), vec!["window raised", "window mirrored Some(3)"]);
+    }
+
+    #[test]
+    fn two_phase_start_creates_and_raises_before_broadcast_and_rebroadcasts_on_settle_tick() {
+        let log = new_log();
+        let (mut l, w) = make(&log, true);
+        w.set_first(false);
+        l.start_window(Some(5)).unwrap();
+        assert_eq!(*log.lock(), vec!["window created", "window mirrored Some(5)", "window raised"]);
+        log.lock().clear();
+        w.set_first(false);
+        l.broadcast_start();
+        assert_eq!(*log.lock(), vec!["window raised", "broadcast TaskbarCreated"]);
+        log.lock().clear();
+        // Ticks 1..5 do not broadcast; tick SETTLE_BROADCAST_TICKS raises (if needed) and re-broadcasts once.
+        for n in 1..=10u32 {
+            if n == SETTLE_BROADCAST_TICKS {
+                w.set_first(false);
+            }
+            let _ = l.tick(Some(5));
+        }
+        assert_eq!(*log.lock(), vec!["window raised", "broadcast TaskbarCreated"]);
     }
 }

@@ -54,7 +54,7 @@ pub mod win;
 
 pub use clicks::{ClickOutcome, ClickRequest, OwnerRef};
 pub use host::{TrayHost, TrayHostConfig};
-pub use model::{IconBitmap, IconId, Snapshot, StableKey, TrayEvent, TrayIcon};
+pub use model::{IconBitmap, IconId, SeedIcon, Snapshot, StableKey, TrayEvent, TrayIcon};
 pub use shared::Counts;
 pub use stall::{StallEvent, StallWatch};
 pub use view::TrayView;
